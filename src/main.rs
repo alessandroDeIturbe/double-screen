@@ -1,5 +1,4 @@
 mod capture;
-mod inject;
 mod net;
 mod proto;
 mod setup;
@@ -7,7 +6,7 @@ mod view;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use proto::{InputEvent, Msg};
+use proto::Msg;
 use std::{sync::{Arc, Mutex, mpsc}, thread, time::{Duration, Instant}};
 
 #[derive(Parser)]
@@ -77,28 +76,8 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, qua
     let mut cap = capture::Capturer::new(monitor)?;
     let rect = cap.rect();
     println!("PIN: {pin}  in ascolto su {addr}");
-    let (tx, mut rx) = net::listen(&addr, &pin)?.split();
+    let (tx, _rx) = net::listen(&addr, &pin)?.split(); // display only: nothing is read from the client
     println!("client connesso");
-
-    // input dal client -> host (Injector creato nel suo thread: puo non essere Send)
-    let (itx, irx) = mpsc::channel();
-    thread::spawn(move || {
-        while let Ok(Msg::Input(ev)) = rx.recv() {
-            if itx.send(ev).is_err() {
-                break;
-            }
-        }
-    });
-    thread::spawn(move || {
-        let Ok(mut inj) = inject::Injector::new(rect) else { return };
-        while let Some(batch) = drain(&irx) {
-            for ev in batch {
-                if let Err(e) = inj.apply(&ev) {
-                    eprintln!("input: {e}");
-                }
-            }
-        }
-    });
 
     // Pipeline: capture (here) -> encode+send thread; cursor in its own thread at ~125 Hz.
     // The rendezvous channel (0) caps queueing: capture waits instead of building a stale backlog.
@@ -139,9 +118,8 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, qua
 }
 
 fn client(addr: String, pin: String) -> Result<()> {
-    let (mut tx, mut rx) = net::connect(&addr, &pin)?.split();
+    let (_tx, mut rx) = net::connect(&addr, &pin)?.split();
     let (msg_tx, msg_rx) = mpsc::channel();
-    let (in_tx, in_rx) = mpsc::channel();
     thread::spawn(move || {
         // JPEG decode here, off the UI thread
         while let Ok(m) = rx.recv() {
@@ -151,7 +129,6 @@ fn client(addr: String, pin: String) -> Result<()> {
                     None => continue,
                 },
                 Msg::Cursor(c) => view::Ev::Cursor(c),
-                Msg::Input(_) => continue,
             };
             if msg_tx.send(ev).is_err() {
                 break;
@@ -159,44 +136,6 @@ fn client(addr: String, pin: String) -> Result<()> {
         }
         eprintln!("connessione chiusa");
     });
-    thread::spawn(move || {
-        while let Some(batch) = drain(&in_rx) {
-            for ev in batch {
-                if tx.send(&Msg::Input(ev)).is_err() {
-                    return;
-                }
-            }
-        }
-    });
-    view::run(msg_rx, in_tx)
+    view::run(msg_rx)
 }
 
-/// Blocks for one event, then takes all that is queued. Consecutive Moves collapse to the last
-/// one: a backlog of stale moves would otherwise delay clicks and keys queued behind it.
-fn drain(rx: &mpsc::Receiver<InputEvent>) -> Option<Vec<InputEvent>> {
-    let mut out = vec![rx.recv().ok()?];
-    while let Ok(e) = rx.try_recv() {
-        match (out.last_mut(), &e) {
-            (Some(l @ InputEvent::Move { .. }), InputEvent::Move { .. }) => *l = e,
-            _ => out.push(e),
-        }
-    }
-    Some(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proto::Button;
-
-    #[test]
-    fn drain_collapses_moves_keeps_order() {
-        let (tx, rx) = mpsc::channel();
-        let mv = |x| InputEvent::Move { x, y: 0.0 };
-        let click = InputEvent::Button { button: Button::Left, down: true };
-        for e in [mv(0.1), mv(0.2), mv(0.3), click.clone(), mv(0.4), mv(0.5)] {
-            tx.send(e).unwrap();
-        }
-        assert_eq!(drain(&rx).unwrap(), vec![mv(0.3), click, mv(0.5)]);
-    }
-}
