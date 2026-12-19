@@ -1,0 +1,138 @@
+//! Encrypted TCP transport: Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s, PSK derived from PIN.
+use crate::proto::Msg;
+use anyhow::{Result, bail, ensure};
+use blake2::{Blake2s256, Digest};
+use snow::{Builder, StatelessTransportState};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+
+const MAX_MSG: usize = 16 << 20;
+const CHUNK: usize = 65519; // Noise limit 65535 minus 16-byte tag
+const PARAMS: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
+
+pub struct Conn(TcpStream, Arc<StatelessTransportState>);
+pub struct Tx(TcpStream, Arc<StatelessTransportState>, u64);
+pub struct Rx(TcpStream, Arc<StatelessTransportState>, u64);
+
+// ponytail: single salted hash; a 6-digit PIN is brute-forceable offline from a sniffed
+// handshake. Swap in argon2/scrypt if the LAN is hostile.
+fn psk(pin: &str) -> [u8; 32] {
+    Blake2s256::new().chain_update(b"double-screen/v1/psk").chain_update(pin.as_bytes()).finalize().into()
+}
+
+fn put(s: &mut TcpStream, b: &[u8]) -> Result<()> {
+    s.write_all(&(b.len() as u16).to_be_bytes())?;
+    Ok(s.write_all(b)?)
+}
+
+fn get(s: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut l = [0; 2];
+    s.read_exact(&mut l)?;
+    let mut b = vec![0; u16::from_be_bytes(l) as usize];
+    s.read_exact(&mut b)?;
+    Ok(b)
+}
+
+fn handshake(mut s: TcpStream, pin: &str, init: bool) -> Result<Conn> {
+    s.set_nodelay(true)?;
+    let k = psk(pin);
+    let b = Builder::new(PARAMS.parse()?).psk(0, &k)?;
+    let mut buf = [0; 1024];
+    let mut hs = if init { b.build_initiator()? } else { b.build_responder()? };
+    if init {
+        let n = hs.write_message(&[], &mut buf)?;
+        put(&mut s, &buf[..n])?;
+        hs.read_message(&get(&mut s)?, &mut buf)?;
+    } else {
+        hs.read_message(&get(&mut s)?, &mut buf)?; // wrong PIN fails here
+        let n = hs.write_message(&[], &mut buf)?;
+        put(&mut s, &buf[..n])?;
+    }
+    Ok(Conn(s, Arc::new(hs.into_stateless_transport_mode()?)))
+}
+
+pub fn listen(addr: &str, pin: &str) -> Result<Conn> {
+    handshake(TcpListener::bind(addr)?.accept()?.0, pin, false)
+}
+
+pub fn connect(addr: &str, pin: &str) -> Result<Conn> {
+    handshake(TcpStream::connect(addr)?, pin, true)
+}
+
+impl Conn {
+    pub fn split(self) -> (Tx, Rx) {
+        let r = self.0.try_clone().expect("tcp clone");
+        (Tx(self.0, self.1.clone(), 0), Rx(r, self.1, 0))
+    }
+}
+
+impl Tx {
+    /// Stream = u32 BE length + postcard bytes, cut into encrypted records.
+    pub fn send(&mut self, m: &Msg) -> Result<()> {
+        let body = postcard::to_allocvec(m)?;
+        ensure!(body.len() <= MAX_MSG, "message too big: {}", body.len());
+        let mut plain = (body.len() as u32).to_be_bytes().to_vec();
+        plain.extend(body);
+        let mut out = vec![0; CHUNK + 16];
+        for c in plain.chunks(CHUNK) {
+            let n = self.1.write_message(self.2, c, &mut out)?;
+            self.2 += 1;
+            put(&mut self.0, &out[..n])?;
+        }
+        Ok(())
+    }
+}
+
+impl Rx {
+    pub fn recv(&mut self) -> Result<Msg> {
+        let mut plain = Vec::new();
+        let mut out = vec![0; CHUNK + 16];
+        let mut want = None;
+        loop {
+            let n = self.1.read_message(self.2, &get(&mut self.0)?, &mut out)?;
+            self.2 += 1;
+            plain.extend_from_slice(&out[..n]);
+            if want.is_none() && plain.len() >= 4 {
+                let l = u32::from_be_bytes(plain[..4].try_into()?) as usize;
+                if l > MAX_MSG {
+                    bail!("message too big: {l}");
+                }
+                want = Some(l + 4);
+            }
+            match want {
+                Some(w) if plain.len() == w => return Ok(postcard::from_bytes(&plain[4..])?),
+                Some(w) if plain.len() > w => bail!("trailing bytes in record"),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_bad_pin() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let addr = format!("127.0.0.1:{port}");
+        let a = addr.clone();
+        let h = std::thread::spawn(move || listen(&a, "1234"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let c = connect(&addr, "1234").unwrap();
+        let (mut stx, mut srx) = c.split();
+        let (mut ltx, mut lrx) = h.join().unwrap().unwrap().split();
+        let m = Msg::Frame { w: 1, h: 2, jpeg: (0..300_000).map(|i| i as u8).collect() };
+        stx.send(&m).unwrap();
+        assert_eq!(lrx.recv().unwrap(), m);
+        ltx.send(&Msg::Cursor(Some((0.5, 0.5)))).unwrap();
+        assert_eq!(srx.recv().unwrap(), Msg::Cursor(Some((0.5, 0.5))));
+
+        let a = addr.clone();
+        let h = std::thread::spawn(move || listen(&a, "1234"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(connect(&addr, "9999").is_err());
+        assert!(h.join().unwrap().is_err());
+    }
+}

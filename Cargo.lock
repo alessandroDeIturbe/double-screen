@@ -838,6 +838,7 @@ name = "double-screen"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake2",
  "clap",
  "enigo",
  "jpeg-encoder",

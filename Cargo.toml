@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+blake2 = "0.11"
 clap = { version = "4.6.10", features = ["derive"] }
 enigo = "0.6.1"
 jpeg-encoder = "0.7.1"
