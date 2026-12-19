@@ -73,7 +73,22 @@ fn main() -> Result<()> {
     }
 }
 
+/// Windows: report physical pixels everywhere. A DPI-unaware host gets the cursor in coordinates scaled by
+/// the monitor's DPI (the virtual monitor sits at 150%) while the monitor rect is physical, so the cursor
+/// drawn on the client lands off target.
+#[cfg(windows)]
+fn dpi_aware() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDpiAwarenessContext(v: isize) -> i32;
+    }
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+    unsafe { SetProcessDpiAwarenessContext(-4) };
+}
+
 fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, stats: bool) -> Result<()> {
+    #[cfg(windows)]
+    dpi_aware();
     if list {
         for m in capture::list_monitors()? {
             println!("{} {} {}x{}+{}+{}{}", m.id, m.name, m.w, m.h, m.x, m.y, if m.primary { " (primary)" } else { "" });
