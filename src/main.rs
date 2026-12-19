@@ -130,6 +130,20 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
     }
     // main thread lives for the whole session, so the Windows per-thread flag sticks
     keep_awake();
+    // The virtual monitor exists only while the host runs: switched on here (Windows asks permission),
+    // switched off when `_vmon` is dropped. With --monitor the user shares an existing screen instead.
+    #[cfg(windows)]
+    let _vmon = if monitor.is_none() {
+        match vdisplay::start() {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("{e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let pin = pin.unwrap_or_else(|| {
         use std::hash::{BuildHasher, RandomState};
         // std-only randomness (RandomState is seeded by the OS); 6 digits, not a secret-grade generator

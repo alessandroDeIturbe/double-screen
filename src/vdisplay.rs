@@ -118,6 +118,122 @@ fn virtual_device() -> Option<String> {
     capture::list_monitors().ok()?.into_iter().filter(|m| !m.primary).last().map(|m| m.name)
 }
 
+/// PnP instance id of the Virtual Display Driver device. While it is enabled Windows shows an extra monitor,
+/// so we enable it only while the host runs.
+const VDD_DEVICE: &str = r"ROOT\DISPLAY\0000";
+
+#[repr(C)]
+struct ShellExecuteInfo {
+    size: u32,
+    mask: u32,
+    hwnd: isize,
+    verb: *const u16,
+    file: *const u16,
+    params: *const u16,
+    dir: *const u16,
+    show: i32,
+    inst: isize,
+    id_list: *mut c_void,
+    class: *const u16,
+    hkey: isize,
+    hotkey: u32,
+    icon: isize,
+    process: isize,
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+    fn GetExitCodeProcess(h: isize, code: *mut u32) -> i32;
+    fn CloseHandle(h: isize) -> i32;
+    fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+}
+
+/// Runs `pnputil /enable-device` or `/disable-device` on the driver, elevated: Windows shows its usual
+/// permission prompt (UAC), which is the only moment admin rights are needed. Waits for the result.
+fn set_device(enable: bool) -> Result<()> {
+    let verb = wide("runas");
+    let file = wide("pnputil.exe");
+    let flag = if enable { "/enable-device" } else { "/disable-device" };
+    let params = wide(&format!("{flag} \"{VDD_DEVICE}\""));
+    let mut info = ShellExecuteInfo {
+        size: std::mem::size_of::<ShellExecuteInfo>() as u32,
+        mask: 0x40, // SEE_MASK_NOCLOSEPROCESS: we need the handle to wait for the exit code
+        hwnd: 0,
+        verb: verb.as_ptr(),
+        file: file.as_ptr(),
+        params: params.as_ptr(),
+        dir: ptr::null(),
+        show: 0, // SW_HIDE
+        inst: 0,
+        id_list: ptr::null_mut(),
+        class: ptr::null(),
+        hkey: 0,
+        hotkey: 0,
+        icon: 0,
+        process: 0,
+    };
+    if unsafe { ShellExecuteExW(&mut info) } == 0 || info.process == 0 {
+        bail!("autorizzazione negata o pnputil non avviabile");
+    }
+    let mut code = 1u32;
+    unsafe {
+        WaitForSingleObject(info.process, 60_000);
+        GetExitCodeProcess(info.process, &mut code);
+        CloseHandle(info.process);
+    }
+    // 0 = done, 3010 = done but a reboot is suggested, 50 = already in the requested state
+    if !matches!(code, 0 | 50 | 3010) {
+        bail!("pnputil ha restituito {code}");
+    }
+    Ok(())
+}
+
+/// Set once the monitor has been switched off again, so Drop and the Ctrl+C handler do not both ask.
+static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn switch_off() {
+    if !OFF.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if let Err(e) = set_device(false) {
+            eprintln!("monitor virtuale non disattivato: {e:#}");
+        }
+    }
+}
+
+/// Console closed or Ctrl+C: hide the virtual monitor before the process goes away.
+unsafe extern "system" fn on_console_event(_kind: u32) -> i32 {
+    switch_off();
+    std::process::exit(0)
+}
+
+/// While alive the virtual monitor exists; dropping it (normal end, error, Ctrl+C) disables it again.
+pub struct Monitor;
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        switch_off();
+    }
+}
+
+/// Enables the virtual monitor (asks for permission) and waits until Windows lists it.
+pub fn start() -> Result<Monitor> {
+    set_device(true).context("attivazione del monitor virtuale")?;
+    OFF.store(false, std::sync::atomic::Ordering::SeqCst);
+    unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) };
+    let t0 = Instant::now();
+    while virtual_device().is_none() {
+        if t0.elapsed() > RELOAD_WAIT {
+            bail!("il monitor virtuale non e' comparso");
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+    Ok(Monitor)
+}
+
 /// The XML with a `<resolution>` for w x h at the top of the list, or None when it already has one
 /// (whitespace-insensitive, so CRLF or different indentation still match) or has no list.
 fn insert_resolution(xml: &str, w: u32, h: u32) -> Option<String> {
