@@ -34,7 +34,26 @@ pub struct Capturer {
     mon: Monitor,
     rect: (i32, i32, u32, u32),
     last: u64,
+}
+
+/// Polls the host cursor; own struct so it can live in its own thread (Enigo may not be Send).
+pub struct CursorReader {
     enigo: Enigo,
+    rect: (i32, i32, u32, u32),
+}
+
+impl CursorReader {
+    pub fn new(rect: (i32, i32, u32, u32)) -> Result<Self> {
+        Ok(Self { enigo: Enigo::new(&Settings::default())?, rect })
+    }
+
+    /// Cursor normalized 0..1 inside monitor, None if outside.
+    pub fn get(&self) -> Option<(f32, f32)> {
+        let (px, py) = self.enigo.location().ok()?;
+        let (x, y, w, h) = self.rect;
+        let (nx, ny) = ((px - x) as f32 / w as f32, (py - y) as f32 / h as f32);
+        ((0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny)).then_some((nx, ny))
+    }
 }
 
 impl Capturer {
@@ -53,7 +72,7 @@ impl Capturer {
         }
         .ok_or_else(|| anyhow!("monitor not found"))?;
         let rect = (mon.x()?, mon.y()?, mon.width()?, mon.height()?);
-        Ok(Self { mon, rect, last: 0, enigo: Enigo::new(&Settings::default())? })
+        Ok(Self { mon, rect, last: 0 })
     }
 
     /// RGBA frame, None if identical to previous.
@@ -69,14 +88,6 @@ impl Capturer {
         }
         self.last = hash;
         Ok(Some((w, h, buf)))
-    }
-
-    /// Cursor normalized 0..1 inside monitor, None if outside.
-    pub fn cursor(&self) -> Option<(f32, f32)> {
-        let (px, py) = self.enigo.location().ok()?;
-        let (x, y, w, h) = self.rect;
-        let (nx, ny) = ((px - x) as f32 / w as f32, (py - y) as f32 / h as f32);
-        ((0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny)).then_some((nx, ny))
     }
 
     pub fn rect(&self) -> (i32, i32, u32, u32) {

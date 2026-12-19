@@ -7,8 +7,8 @@ mod view;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use proto::Msg;
-use std::{sync::mpsc, thread, time::{Duration, Instant}};
+use proto::{InputEvent, Msg};
+use std::{sync::{Arc, Mutex, mpsc}, thread, time::{Duration, Instant}};
 
 #[derive(Parser)]
 struct Cli {
@@ -77,31 +77,62 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, qua
     let mut cap = capture::Capturer::new(monitor)?;
     let rect = cap.rect();
     println!("PIN: {pin}  in ascolto su {addr}");
-    let (mut tx, mut rx) = net::listen(&addr, &pin)?.split();
+    let (tx, mut rx) = net::listen(&addr, &pin)?.split();
     println!("client connesso");
 
     // input dal client -> host (Injector creato nel suo thread: puo non essere Send)
+    let (itx, irx) = mpsc::channel();
+    thread::spawn(move || {
+        while let Ok(Msg::Input(ev)) = rx.recv() {
+            if itx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
     thread::spawn(move || {
         let Ok(mut inj) = inject::Injector::new(rect) else { return };
-        while let Ok(Msg::Input(ev)) = rx.recv() {
-            if let Err(e) = inj.apply(&ev) {
-                eprintln!("input: {e}");
+        while let Some(batch) = drain(&irx) {
+            for ev in batch {
+                if let Err(e) = inj.apply(&ev) {
+                    eprintln!("input: {e}");
+                }
             }
         }
     });
 
-    let frame_dt = Duration::from_millis(33); // ponytail: 30fps fissi, adattivo se serve
-    let mut last_cursor = None;
+    // Pipeline: capture (here) -> encode+send thread; cursor in its own thread at ~125 Hz.
+    // The rendezvous channel (0) caps queueing: capture waits instead of building a stale backlog.
+    let tx = Arc::new(Mutex::new(tx));
+    let tx_cur = tx.clone();
+    thread::spawn(move || {
+        let Ok(cur) = capture::CursorReader::new(rect) else { return };
+        let mut last = None;
+        loop {
+            let c = cur.get();
+            if c != last {
+                if tx_cur.lock().unwrap().send(&Msg::Cursor(c)).is_err() {
+                    return;
+                }
+                last = c;
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+    });
+    let (ftx, frx) = mpsc::sync_channel::<(u32, u32, Vec<u8>)>(0);
+    let sender = thread::spawn(move || -> Result<()> {
+        while let Ok((w, h, rgba)) = frx.recv() {
+            let jpeg = capture::encode_jpeg(w, h, &rgba, quality)?;
+            tx.lock().unwrap().send(&Msg::Frame { w, h, jpeg })?;
+        }
+        Ok(())
+    });
+    let frame_dt = Duration::from_millis(16); // ponytail: 60fps cap; capture itself (~20ms) is the real limit
     loop {
         let t = Instant::now();
-        if let Some((w, h, rgba)) = cap.next_frame()? {
-            let jpeg = capture::encode_jpeg(w, h, &rgba, quality)?;
-            tx.send(&Msg::Frame { w, h, jpeg })?;
-        }
-        let c = cap.cursor();
-        if c != last_cursor {
-            tx.send(&Msg::Cursor(c))?;
-            last_cursor = c;
+        if let Some(f) = cap.next_frame()? {
+            if ftx.send(f).is_err() {
+                return sender.join().expect("sender thread panicked"); // sender stopped: report why
+            }
         }
         thread::sleep(frame_dt.saturating_sub(t.elapsed()));
     }
@@ -112,19 +143,60 @@ fn client(addr: String, pin: String) -> Result<()> {
     let (msg_tx, msg_rx) = mpsc::channel();
     let (in_tx, in_rx) = mpsc::channel();
     thread::spawn(move || {
+        // JPEG decode here, off the UI thread
         while let Ok(m) = rx.recv() {
-            if msg_tx.send(m).is_err() {
+            let ev = match m {
+                Msg::Frame { jpeg, .. } => match view::decode(&jpeg) {
+                    Some(i) => view::Ev::Frame(i),
+                    None => continue,
+                },
+                Msg::Cursor(c) => view::Ev::Cursor(c),
+                Msg::Input(_) => continue,
+            };
+            if msg_tx.send(ev).is_err() {
                 break;
             }
         }
         eprintln!("connessione chiusa");
     });
     thread::spawn(move || {
-        while let Ok(ev) = in_rx.recv() {
-            if tx.send(&Msg::Input(ev)).is_err() {
-                break;
+        while let Some(batch) = drain(&in_rx) {
+            for ev in batch {
+                if tx.send(&Msg::Input(ev)).is_err() {
+                    return;
+                }
             }
         }
     });
     view::run(msg_rx, in_tx)
+}
+
+/// Blocks for one event, then takes all that is queued. Consecutive Moves collapse to the last
+/// one: a backlog of stale moves would otherwise delay clicks and keys queued behind it.
+fn drain(rx: &mpsc::Receiver<InputEvent>) -> Option<Vec<InputEvent>> {
+    let mut out = vec![rx.recv().ok()?];
+    while let Ok(e) = rx.try_recv() {
+        match (out.last_mut(), &e) {
+            (Some(l @ InputEvent::Move { .. }), InputEvent::Move { .. }) => *l = e,
+            _ => out.push(e),
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::Button;
+
+    #[test]
+    fn drain_collapses_moves_keeps_order() {
+        let (tx, rx) = mpsc::channel();
+        let mv = |x| InputEvent::Move { x, y: 0.0 };
+        let click = InputEvent::Button { button: Button::Left, down: true };
+        for e in [mv(0.1), mv(0.2), mv(0.3), click.clone(), mv(0.4), mv(0.5)] {
+            tx.send(e).unwrap();
+        }
+        assert_eq!(drain(&rx).unwrap(), vec![mv(0.3), click, mv(0.5)]);
+    }
 }

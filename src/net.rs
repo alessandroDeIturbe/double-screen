@@ -22,8 +22,11 @@ fn psk(pin: &str) -> [u8; 32] {
 }
 
 fn put(s: &mut TcpStream, b: &[u8]) -> Result<()> {
-    s.write_all(&(b.len() as u16).to_be_bytes())?;
-    Ok(s.write_all(b)?)
+    // one write: with TCP_NODELAY, separate length+body writes become two packets
+    let mut v = Vec::with_capacity(b.len() + 2);
+    v.extend_from_slice(&(b.len() as u16).to_be_bytes());
+    v.extend_from_slice(b);
+    Ok(s.write_all(&v)?)
 }
 
 fn get(s: &mut TcpStream) -> Result<Vec<u8>> {
@@ -124,8 +127,14 @@ mod tests {
         let (mut stx, mut srx) = c.split();
         let (mut ltx, mut lrx) = h.join().unwrap().unwrap().split();
         let m = Msg::Frame { w: 1, h: 2, jpeg: (0..300_000).map(|i| i as u8).collect() };
-        stx.send(&m).unwrap();
+        // send on its own thread: 300 KB exceeds the Windows loopback buffer, so a same-thread send would block
+        let m2 = m.clone();
+        let w = std::thread::spawn(move || {
+            stx.send(&m2).unwrap();
+            stx
+        });
         assert_eq!(lrx.recv().unwrap(), m);
+        let _stx = w.join().unwrap();
         ltx.send(&Msg::Cursor(Some((0.5, 0.5)))).unwrap();
         assert_eq!(srx.recv().unwrap(), Msg::Cursor(Some((0.5, 0.5))));
 

@@ -1,5 +1,5 @@
 //! Client: shows decoded frames, forwards input. Runs on main thread.
-use crate::proto::{Button, InputEvent, KeyId, Msg};
+use crate::proto::{Button, InputEvent, KeyId};
 use softbuffer::{Context, Surface};
 use std::{
     num::NonZeroU32,
@@ -20,19 +20,27 @@ use zune_jpeg::{
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
 };
 
-struct Img {
+pub struct Img {
     w: usize,
     h: usize,
     rgb: Vec<u8>,
 }
 
+/// Already-decoded events for the UI thread.
+pub enum Ev {
+    Frame(Img),
+    Cursor(Option<(f32, f32)>),
+}
+
 struct App {
-    rx: Receiver<Msg>,
+    rx: Receiver<Ev>,
     tx: Sender<InputEvent>,
     win: Option<Rc<Window>>,
     surf: Option<Surface<Rc<Window>, Rc<Window>>>,
     img: Option<Img>,
     cursor: Option<(f32, f32)>,
+    /// local pointer is over the video: the OS cursor is already drawn with zero lag, skip the host one
+    pointer_in: bool,
 }
 
 /// Largest aspect-preserving rect (x, y, w, h) centered in the window.
@@ -48,7 +56,7 @@ fn to_norm(px: f64, py: f64, r: (f64, f64, f64, f64)) -> Option<(f32, f32)> {
     ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x as f32, y as f32))
 }
 
-fn decode(jpeg: &[u8]) -> Option<Img> {
+pub fn decode(jpeg: &[u8]) -> Option<Img> {
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut d = JpegDecoder::new_with_options(ZCursor::new(jpeg), opts);
     let rgb = d.decode().ok()?;
@@ -107,15 +115,17 @@ impl App {
             let dw = (rw as usize).min(width as usize - x0);
             let dh = (rh as usize).min(height as usize - y0);
             // ponytail: nearest-neighbor scaling, add bilinear if quality matters.
+            // Column map computed once per draw: no per-pixel division.
+            let xs: Vec<usize> = (0..dw).map(|x| (x * img.w / dw).min(img.w - 1) * 3).collect();
             for y in 0..dh {
                 let sy = (y * img.h / dh).min(img.h - 1);
+                let src = &img.rgb[sy * img.w * 3..][..img.w * 3];
                 let row = &mut buf[(y0 + y) * width as usize + x0..][..dw];
-                for (x, p) in row.iter_mut().enumerate() {
-                    let i = (sy * img.w + (x * img.w / dw).min(img.w - 1)) * 3;
-                    *p = (img.rgb[i] as u32) << 16 | (img.rgb[i + 1] as u32) << 8 | img.rgb[i + 2] as u32;
+                for (p, &i) in row.iter_mut().zip(&xs) {
+                    *p = (src[i] as u32) << 16 | (src[i + 1] as u32) << 8 | src[i + 2] as u32;
                 }
             }
-            if let Some((cx, cy)) = self.cursor {
+            if let (Some((cx, cy)), false) = (self.cursor, self.pointer_in) {
                 let (px, py) = ((rx + cx as f64 * rw) as i64, (ry + cy as f64 * rh) as i64);
                 for y in py.max(0)..(py + 6).min(height as i64) {
                     for x in px.max(0)..(px + 6).min(width as i64) {
@@ -141,23 +151,20 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         // Drain without blocking; decode only the last frame.
-        let mut last = None;
         let mut dirty = false;
         loop {
             match self.rx.try_recv() {
-                Ok(Msg::Frame { jpeg, .. }) => last = Some(jpeg),
-                Ok(Msg::Cursor(c)) => {
+                Ok(Ev::Frame(i)) => {
+                    self.img = Some(i);
+                    dirty = true;
+                }
+                Ok(Ev::Cursor(c)) => {
                     self.cursor = c;
                     dirty = true;
                 }
-                Ok(Msg::Input(_)) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return el.exit(),
             }
-        }
-        if let Some(i) = last.and_then(|j| decode(&j)) {
-            self.img = Some(i);
-            dirty = true;
         }
         if dirty {
             if let Some(w) = &self.win {
@@ -178,10 +185,13 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some((x, y)) = self.rect().and_then(|r| to_norm(position.x, position.y, r)) {
+                let n = self.rect().and_then(|r| to_norm(position.x, position.y, r));
+                self.pointer_in = n.is_some();
+                if let Some((x, y)) = n {
                     let _ = self.tx.send(InputEvent::Move { x, y });
                 }
             }
+            WindowEvent::CursorLeft { .. } => self.pointer_in = false,
             WindowEvent::MouseInput { state, button, .. } => {
                 let b = match button {
                     MouseButton::Left => Button::Left,
@@ -219,9 +229,9 @@ impl ApplicationHandler for App {
     }
 }
 
-pub fn run(rx: Receiver<Msg>, tx: Sender<InputEvent>) -> anyhow::Result<()> {
+pub fn run(rx: Receiver<Ev>, tx: Sender<InputEvent>) -> anyhow::Result<()> {
     let el = EventLoop::new()?;
-    let mut app = App { rx, tx, win: None, surf: None, img: None, cursor: None };
+    let mut app = App { rx, tx, win: None, surf: None, img: None, cursor: None, pointer_in: false };
     el.run_app(&mut app)?;
     Ok(())
 }
