@@ -298,6 +298,10 @@ struct HostUi {
     /// None = the client's screen size.
     size: Option<(u32, u32)>,
     run: Option<HostRun>,
+    /// Worker told to stop, not finished yet (never joined on the UI thread).
+    stopping: Option<HostRun>,
+    /// Start again once `stopping` is done (settings changed while listening).
+    restart: bool,
     peer: Option<SocketAddr>,
     res: Option<(u32, u32)>,
     /// Last HIST samples of fps, encode ms, kbit/s.
@@ -348,6 +352,8 @@ impl App {
                 monitor: None,
                 size: None,
                 run: None,
+                stopping: None,
+                restart: false,
                 peer: None,
                 res: None,
                 hist: VecDeque::new(),
@@ -398,7 +404,12 @@ impl App {
 
     /// Worker: bind once, then run sessions back to back until stopped.
     fn start_host(&mut self) {
-        keep_awake();
+        // the old worker still owns the port: `poll` starts us when it is gone
+        if self.host.stopping.is_some() {
+            self.host.restart = true;
+            return;
+        }
+        keep_awake(true);
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let (pin, monitor, size) = (self.host.pin.clone(), self.host.monitor, self.host.size);
@@ -427,13 +438,14 @@ impl App {
         self.host.run = Some(HostRun { stop, rx, join });
     }
 
-    /// Stops the worker and waits for it. A worker blocked in `accept` is woken by a throwaway local
-    /// connection (its handshake fails at once).
+    /// Asks the worker to stop; `poll` notices when it has finished (no join on the UI thread). A worker
+    /// blocked in `accept` is woken by a throwaway local connection (its handshake fails at once).
     fn stop_host(&mut self) {
         let Some(r) = self.host.run.take() else { return };
         r.stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], PORT)), Duration::from_millis(500));
-        let _ = r.join.join();
+        keep_awake(false);
+        self.host.stopping = Some(r);
         (self.host.peer, self.host.res) = (None, None);
         self.host.hist.clear();
     }
@@ -464,7 +476,7 @@ impl App {
 
     /// Connected: start decoding and show the video fullscreen.
     fn video(&mut self, conn: net::Conn, addr: String, rtt: Duration) {
-        keep_awake();
+        keep_awake(true);
         let ctx = self.ctx.clone();
         let s = client_stream(conn, move || ctx.request_repaint());
         self.screen = Screen::Video(Video::new(s, addr, rtt));
@@ -523,9 +535,20 @@ impl App {
                 }
             }
         }
+        // the worker ended without saying so (panic): fatal
+        if fatal.is_none() && self.host.run.as_ref().is_some_and(|r| r.join.is_finished()) {
+            fatal = Some("il thread host si e' interrotto".into());
+        }
         if let Some(e) = fatal {
+            self.host.restart = false;
             self.stop_host();
             self.screen = Screen::Error(Fail::Other("Host non avviato".into(), e));
+        }
+        if self.host.stopping.as_ref().is_some_and(|r| r.join.is_finished()) {
+            self.host.stopping = None;
+            if std::mem::take(&mut self.host.restart) {
+                self.start_host();
+            }
         }
         let mut failed = None;
         if let Some(i) = &mut self.install {
@@ -621,7 +644,9 @@ impl App {
             return self.live(ui, p, narrow, peer);
         }
         let running = self.host.run.is_some();
-        ui.label(txt(if running { "In attesa del client" } else { "Fermo" }, 18.0, false, p.muted));
+        let stopping = self.host.stopping.is_some();
+        let state = if running { "In attesa del client" } else if stopping { "Arresto..." } else { "Fermo" };
+        ui.label(txt(state, 18.0, false, p.muted));
         let pin = format!("{} {}", &self.host.pin[..3], &self.host.pin[3..]);
         ui.label(txt(pin, if narrow { 72.0 } else { 128.0 }, true, p.ink));
         let addr = format!("{}:{PORT}", self.host.ip);
@@ -682,11 +707,13 @@ impl App {
         // new choice while listening: restart so the next client gets it
         if running && (old_m, old_s) != (self.host.monitor, self.host.size) {
             self.stop_host();
-            self.start_host();
+            self.host.restart = true;
         }
         let (mut toggle, mut leave) = (false, false);
         actions(ui, |ui| {
-            toggle = btn(ui, if running { "Ferma" } else { "Avvia" }, true, p).clicked();
+            ui.add_enabled_ui(!stopping, |ui| {
+                toggle = btn(ui, if running { "Ferma" } else { "Avvia" }, true, p).clicked();
+            });
             leave = link(ui, "Cambia ruolo", p.muted, p).clicked();
         });
         if toggle && running {
@@ -695,6 +722,7 @@ impl App {
             self.start_host();
         }
         if leave {
+            self.host.restart = false;
             self.stop_host();
             self.screen = Screen::Role;
         }
@@ -1012,6 +1040,7 @@ impl eframe::App for App {
                     ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                 } else {
                     ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                    keep_awake(false);
                     self.screen = Screen::Error(Fail::Lost(Instant::now()));
                 }
             }
@@ -1032,8 +1061,14 @@ impl eframe::App for App {
     }
 
     /// Closing the window stops a running host (the listener and the client's connection end with it).
+    /// Waits at most 3 s for the worker (it drops the virtual monitor); never hangs the exit.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_host();
+        keep_awake(false);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(3) && self.host.stopping.as_ref().is_some_and(|r| !r.join.is_finished()) {
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 

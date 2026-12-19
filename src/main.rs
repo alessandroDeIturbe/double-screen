@@ -12,12 +12,12 @@ mod setup;
 mod vdisplay;
 mod view;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use proto::Msg;
 use std::{
     net::{Shutdown, SocketAddr, TcpListener},
-    sync::{Arc, Mutex, Once, atomic::{AtomicBool, Ordering}, mpsc::{self, RecvTimeoutError}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, RecvTimeoutError}},
     thread,
     time::{Duration, Instant},
 };
@@ -79,7 +79,11 @@ enum Cmd {
 /// Dispatches the subcommand; without one, opens the GUI.
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        None => gui::run(None),
+        None => {
+            #[cfg(windows)]
+            dpi_aware();
+            gui::run(None)
+        }
         Some(Cmd::Host { addr, pin, monitor, list, stats }) => host(addr, pin, monitor, list, stats),
         Some(Cmd::Client { addr, pin }) => client(addr, pin),
         Some(Cmd::Setup { role, yes, dry_run, os }) => setup::run(role, yes, dry_run, os),
@@ -99,31 +103,38 @@ fn dpi_aware() {
     unsafe { SetProcessDpiAwarenessContext(-4) };
 }
 
-/// A mirror nobody touches would let the display sleep. Windows: keep screen and system awake (the flag is
-/// per thread, so call this from the thread that lives as long as the program). macOS: `caffeinate` tied to
-/// our pid, it exits with us. Linux: not handled. Only the first call does anything.
-fn keep_awake() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(keep_awake_now);
-}
-
-fn keep_awake_now() {
+/// A mirror nobody touches would let the display sleep. `on` = keep awake, `!on` = back to normal.
+/// Windows: the flag is per thread, so call it from the same thread both times (the UI/main thread).
+/// macOS: a `caffeinate` child, killed on release (and tied to our pid, so it exits with us anyway).
+/// Linux: not handled.
+pub fn keep_awake(on: bool) {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn SetThreadExecutionState(flags: u32) -> u32;
         }
-        // ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
-        unsafe { SetThreadExecutionState(0x8000_0003) };
+        // ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED, or ES_CONTINUOUS alone to clear them
+        unsafe { SetThreadExecutionState(if on { 0x8000_0003 } else { 0x8000_0000 }) };
     }
     #[cfg(target_os = "macos")]
     {
-        let pid = std::process::id().to_string();
-        if std::process::Command::new("caffeinate").args(["-d", "-i", "-w", &pid]).spawn().is_err() {
-            eprintln!("caffeinate non disponibile: lo schermo potrebbe spegnersi");
+        static CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+        let mut c = CHILD.lock().unwrap();
+        if on && c.is_none() {
+            let pid = std::process::id().to_string();
+            match std::process::Command::new("caffeinate").args(["-d", "-i", "-w", &pid]).spawn() {
+                Ok(ch) => *c = Some(ch),
+                Err(_) => eprintln!("caffeinate non disponibile: lo schermo potrebbe spegnersi"),
+            }
+        } else if !on {
+            if let Some(mut ch) = c.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
         }
     }
+    let _ = on;
 }
 
 /// What a running host session reports (the CLI prints it, the GUI shows it). Called from worker threads.
@@ -157,8 +168,11 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
         return Ok(());
     }
     // main thread lives for the whole session, so the Windows per-thread flag sticks
-    keep_awake();
+    keep_awake(true);
     let pin = pin.unwrap_or_else(new_pin);
+    if pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("il PIN deve essere di 6 cifre");
+    }
     println!("PIN: {pin}  in ascolto su {addr}");
     let l = TcpListener::bind(&addr)?;
     let report: Report = Arc::new(move |e| match e {
@@ -167,7 +181,28 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
         HostEv::Stats { fps, ms, kbps } if stats && fps > 0.0 => println!("{fps:.1} fps  encode {ms:.1} ms  {kbps:.0} kbit/s"),
         _ => {}
     });
-    host_session(&l, &pin, monitor, None, &AtomicBool::new(false), report)
+    // a failed handshake (wrong PIN, port scan) must not end the host: listen again
+    loop {
+        match host_session(&l, &pin, monitor, None, &AtomicBool::new(false), report.clone()) {
+            Err(e) if handshake_failed(&e) => eprintln!("connessione rifiutata: {e:#}"),
+            r => return r,
+        }
+    }
+}
+
+/// Marks an error from the accept + handshake phase of `host_session`.
+#[derive(Debug)]
+struct HandshakeFailed;
+
+impl std::fmt::Display for HandshakeFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("handshake fallito")
+    }
+}
+
+/// True if `e` came from accept/handshake (nobody was streaming): the host can just listen again.
+pub fn handshake_failed(e: &anyhow::Error) -> bool {
+    e.is::<HandshakeFailed>()
 }
 
 /// One host session on an already bound listener: accept + handshake ONE client, then stream until the
@@ -181,7 +216,19 @@ pub fn host_session(
     stop: &AtomicBool,
     report: Report,
 ) -> Result<()> {
-    let (conn, peer) = net::listen(l, pin)?;
+    let (conn, peer) = match net::listen(l, pin) {
+        Ok(x) => x,
+        Err(e) => {
+            // brute-force throttle: 1 s before the caller accepts again (cut short by `stop`)
+            for _ in 0..10 {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            return Err(e.context(HandshakeFailed));
+        }
+    };
     let (tx, rx) = conn.split();
     let closer = tx.closer()?;
     report(HostEv::Connected(peer));
@@ -211,7 +258,12 @@ fn stream(
         while let Ok(m) = rx.recv() {
             if let Msg::Hello { w, h } = m {
                 if let Some(t) = hello_tx.take() {
-                    let _ = t.send((w, h));
+                    if (640..=7680).contains(&w) && (480..=4320).contains(&h) {
+                        let _ = t.send((w, h));
+                    } else {
+                        // dropping `t` makes the waiting side give up at once: monitor left as it is
+                        eprintln!("risoluzione del client ignorata: {w}x{h}");
+                    }
                 }
             }
         }
@@ -255,10 +307,12 @@ fn stream(
     thread::spawn(move || {
         let Ok(cur) = capture::CursorReader::new(rect) else { return };
         let mut last = None;
+        let mut sent = Instant::now();
         loop {
             let c = cur.get();
-            // send only on change: an idle cursor costs no bandwidth
-            if c != last {
+            // send on change, plus ~1 s keepalive: a vanished client makes the send fail even if the cursor is idle
+            if c != last || sent.elapsed() >= Duration::from_secs(1) {
+                sent = Instant::now();
                 if tx_cur.lock().unwrap().send(&Msg::Cursor(c)).is_err() {
                     return;
                 }
@@ -330,7 +384,7 @@ fn stream(
 
 /// Client CLI: connects, then shows the video window (same window as the GUI's video screen).
 fn client(addr: String, pin: String) -> Result<()> {
-    keep_awake();
+    keep_awake(true);
     let s = net::dial(&addr)?;
     // handshake = one round trip: shown in the HUD as the latency
     let t = Instant::now();
