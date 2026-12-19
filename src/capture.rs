@@ -1,7 +1,15 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
+use openh264::{
+    encoder::{BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, RateControlMode, UsageType},
+    formats::{RgbaSliceU8, YUVBuffer},
+    OpenH264API,
+};
 use enigo::{Enigo, Mouse, Settings};
 use std::hash::{DefaultHasher, Hasher};
 use xcap::Monitor;
+
+/// H.264 target bitrate. LAN has headroom: raise if text smears while scrolling.
+pub const BITRATE_BPS: u32 = 12_000_000;
 
 pub struct MonitorInfo {
     pub id: u32,
@@ -95,31 +103,43 @@ impl Capturer {
     }
 }
 
-pub fn encode_jpeg(w: u32, h: u32, rgba: &[u8], quality: u8) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    jpeg_encoder::Encoder::new(&mut out, quality).encode(
-        rgba,
-        u16::try_from(w)?,
-        u16::try_from(h)?,
-        jpeg_encoder::ColorType::Rgba,
-    )?;
-    Ok(out)
+/// Low-latency H.264 encoder: P-frames only (OpenH264 has no B-frames/lookahead), IDR on demand.
+pub struct H264 {
+    enc: Encoder,
+    yuv: YUVBuffer,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl H264 {
+    pub fn new() -> Result<Self> {
+        let cfg = EncoderConfig::new()
+            .usage_type(UsageType::ScreenContentRealTime)
+            .rate_control_mode(RateControlMode::Bitrate)
+            .bitrate(BitRate::from_bps(BITRATE_BPS))
+            .max_frame_rate(FrameRate::from_hz(60.0))
+            .complexity(Complexity::Low)
+            .scene_change_detect(false) // IDR only when we ask: no surprise bitrate spikes
+            // Encoder-side skipping could drop the last frame before the screen goes static
+            // (nothing would resend it); the capture pipeline already drops frames when we lag.
+            .skip_frames(false);
+        Ok(Self { enc: Encoder::with_api_config(OpenH264API::from_source(), cfg)?, yuv: YUVBuffer::new(2, 2) })
+    }
 
-    #[test]
-    fn jpeg_roundtrip_and_monitors() {
-        let (w, h) = (16u32, 8u32);
-        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i * 2) as u8, 100, 200, 255]).collect();
-        let jpg = encode_jpeg(w, h, &rgba, 80).unwrap();
-        let mut dec = zune_jpeg::JpegDecoder::new(zune_jpeg::zune_core::bytestream::ZCursor::new(&jpg));
-        let px = dec.decode().unwrap();
-        let info = dec.info().unwrap();
-        assert_eq!((info.width as u32, info.height as u32), (w, h));
-        assert_eq!(px.len(), (w * h * 3) as usize);
-        let _ = list_monitors(); // must not panic; Err/empty ok headless
+    /// RGBA -> YUV420; becomes the picture for the next `encode`.
+    pub fn load(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
+        ensure!(w.is_multiple_of(2) && h.is_multiple_of(2), "odd frame size {w}x{h} unsupported by YUV420");
+        self.yuv = YUVBuffer::from_rgba8_source(RgbaSliceU8::new(rgba, (w as usize, h as usize)));
+        Ok(())
+    }
+
+    /// Encodes the loaded picture -> (is IDR, Annex B bytes). None if the encoder emitted nothing.
+    pub fn encode(&mut self, idr: bool) -> Result<Option<(bool, Vec<u8>)>> {
+        if idr {
+            self.enc.force_intra_frame();
+        }
+        let bs = self.enc.encode(&self.yuv)?;
+        Ok(match bs.frame_type() {
+            FrameType::Skip | FrameType::Invalid => None,
+            t => Some((t == FrameType::IDR, bs.to_vec())),
+        })
     }
 }

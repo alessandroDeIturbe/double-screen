@@ -14,10 +14,7 @@ use winit::{
     keyboard::{Key, NamedKey},
     window::{Fullscreen, Window, WindowId},
 };
-use zune_jpeg::{
-    JpegDecoder,
-    zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
-};
+use openh264::{decoder::Decoder, formats::YUVSource};
 
 pub struct Img {
     w: usize,
@@ -46,12 +43,40 @@ fn video_rect(ww: f64, wh: f64, vw: f64, vh: f64) -> (f64, f64, f64, f64) {
     ((ww - w) / 2.0, (wh - h) / 2.0, w, h)
 }
 
-pub fn decode(jpeg: &[u8]) -> Option<Img> {
-    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut d = JpegDecoder::new_with_options(ZCursor::new(jpeg), opts);
-    let rgb = d.decode().ok()?;
-    let i = d.info()?;
-    Some(Img { w: i.width as usize, h: i.height as usize, rgb })
+/// H.264 decoder that never panics on bad input: after an error it drops its state
+/// and ignores everything until the next keyframe (host sends one every ~2s).
+pub struct H264 {
+    dec: Option<Decoder>,
+}
+
+impl H264 {
+    pub fn new() -> Self {
+        Self { dec: None }
+    }
+
+    pub fn decode(&mut self, keyframe: bool, data: &[u8]) -> Option<Img> {
+        if self.dec.is_none() {
+            if !keyframe {
+                return None;
+            }
+            self.dec = Some(Decoder::new().ok()?);
+        }
+        let dec = self.dec.as_mut()?;
+        match dec.decode(data) {
+            Ok(Some(yuv)) => {
+                let (w, h) = yuv.dimensions();
+                let mut rgb = vec![0; w * h * 3];
+                yuv.write_rgb8(&mut rgb);
+                Some(Img { w, h, rgb })
+            }
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!("h264 decode error ({e}), waiting for next keyframe");
+                self.dec = None;
+                None
+            }
+        }
+    }
 }
 
 impl App {
@@ -181,5 +206,45 @@ mod tests {
         let r = video_rect(1000.0, 1000.0, 1600.0, 900.0);
         assert_eq!((r.0, r.2), (0.0, 1000.0));
         assert!((r.1 - 218.75).abs() < 1e-9 && (r.3 - 562.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn h264_roundtrip() {
+        let (w, h) = (64u32, 48u32);
+        // Gradient background + 16x16 colored square in the center (the part we check).
+        let frame = |c: [u8; 3]| -> Vec<u8> {
+            (0..w * h)
+                .flat_map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    if x.abs_diff(w / 2) < 8 && y.abs_diff(h / 2) < 8 { [c[0], c[1], c[2], 255] } else { [x as u8 * 4, y as u8 * 5, 90, 255] }
+                })
+                .collect()
+        };
+        let colors = [[200, 40, 40], [40, 200, 40], [40, 40, 200], [220, 220, 30]];
+        let mut enc = crate::capture::H264::new().unwrap();
+        let mut stream = vec![];
+        for (i, c) in colors.iter().enumerate() {
+            enc.load(w, h, &frame(*c)).unwrap();
+            stream.push((enc.encode(i == 0 || i == 2).unwrap().unwrap(), *c));
+        }
+        assert!(stream[0].0.0 && !stream[1].0.0 && stream[2].0.0 && !stream[3].0.0, "IDR flags wrong");
+
+        let near = |img: &Img, c: [u8; 3]| {
+            assert_eq!((img.w, img.h), (w as usize, h as usize));
+            let p = &img.rgb[(img.h / 2 * img.w + img.w / 2) * 3..][..3];
+            assert!(p.iter().zip(c).all(|(&a, b)| a.abs_diff(b) < 25), "got {p:?} want {c:?}");
+        };
+        let mut dec = H264::new();
+        for ((key, data), c) in &stream {
+            near(&dec.decode(*key, data).unwrap(), *c);
+        }
+
+        // Late joiner / after corruption: P-frames are ignored, resync on the next IDR.
+        let mut dec = H264::new();
+        assert!(dec.decode(false, &stream[1].0.1).is_none());
+        assert!(dec.decode(true, &[0, 0, 0, 1, 0x65, 0xff, 0x00, 0x13]).is_none()); // garbage: no panic
+        let ((_, idr), c) = &stream[2];
+        near(&dec.decode(true, idr).unwrap(), *c);
+        near(&dec.decode(false, &stream[3].0.1).unwrap(), stream[3].1);
     }
 }

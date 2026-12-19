@@ -7,7 +7,17 @@ mod view;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use proto::Msg;
-use std::{sync::{Arc, Mutex, mpsc}, thread, time::{Duration, Instant}};
+use std::{
+    sync::{Arc, Mutex, mpsc::{self, RecvTimeoutError}},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Periodic IDR so a decoder that hit an error resyncs quickly.
+const IDR_EVERY: Duration = Duration::from_secs(2);
+/// Re-encode the last picture this many times once the screen goes static: H.264 P-frames
+/// refine quality, otherwise text can stay blurry after a big change.
+const REFINE: u8 = 3;
 
 #[derive(Parser)]
 struct Cli {
@@ -29,10 +39,11 @@ enum Cmd {
         monitor: Option<u32>,
         #[arg(long)]
         list: bool,
-        #[arg(long, default_value_t = 70)]
-        quality: u8,
+        /// ogni secondo: fps inviati, ms medi di encode, kbit/s
+        #[arg(long)]
+        stats: bool,
     },
-    /// Secondo schermo: mostra il video dell'host e invia input
+    /// Secondo schermo: mostra il video dell'host (solo display)
     Client {
         addr: String,
         #[arg(long)]
@@ -56,13 +67,13 @@ enum Cmd {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Host { addr, pin, monitor, list, quality } => host(addr, pin, monitor, list, quality),
+        Cmd::Host { addr, pin, monitor, list, stats } => host(addr, pin, monitor, list, stats),
         Cmd::Client { addr, pin } => client(addr, pin),
         Cmd::Setup { role, yes, dry_run, os } => setup::run(role, yes, dry_run, os),
     }
 }
 
-fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, quality: u8) -> Result<()> {
+fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, stats: bool) -> Result<()> {
     if list {
         for m in capture::list_monitors()? {
             println!("{} {} {}x{}+{}+{}{}", m.id, m.name, m.w, m.h, m.x, m.y, if m.primary { " (primary)" } else { "" });
@@ -99,11 +110,40 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, qua
     });
     let (ftx, frx) = mpsc::sync_channel::<(u32, u32, Vec<u8>)>(0);
     let sender = thread::spawn(move || -> Result<()> {
-        while let Ok((w, h, rgba)) = frx.recv() {
-            let jpeg = capture::encode_jpeg(w, h, &rgba, quality)?;
-            tx.lock().unwrap().send(&Msg::Frame { w, h, jpeg })?;
+        let mut enc = capture::H264::new()?; // one encoder per connection: first frame is IDR
+        let (mut w, mut h, mut refine) = (0, 0, 0);
+        let mut last_idr: Option<Instant> = None;
+        let (mut t0, mut n, mut enc_t, mut bytes) = (Instant::now(), 0u32, Duration::ZERO, 0usize);
+        loop {
+            match frx.recv_timeout(Duration::from_millis(50)) {
+                Ok((fw, fh, rgba)) => {
+                    enc.load(fw, fh, &rgba)?;
+                    (w, h, refine) = (fw, fh, REFINE);
+                }
+                Err(RecvTimeoutError::Timeout) if refine > 0 => refine -= 1,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+            let t = Instant::now();
+            let idr = last_idr.is_none_or(|i| i.elapsed() >= IDR_EVERY);
+            let Some((keyframe, data)) = enc.encode(idr)? else { continue };
+            enc_t += t.elapsed();
+            if keyframe {
+                last_idr = Some(Instant::now());
+            }
+            (n, bytes) = (n + 1, bytes + data.len());
+            tx.lock().unwrap().send(&Msg::Frame { w, h, keyframe, data })?;
+            if stats && t0.elapsed() >= Duration::from_secs(1) {
+                let s = t0.elapsed().as_secs_f64();
+                println!(
+                    "{:.1} fps  encode {:.1} ms  {:.0} kbit/s",
+                    n as f64 / s,
+                    enc_t.as_secs_f64() * 1000.0 / n as f64,
+                    bytes as f64 * 8.0 / 1000.0 / s
+                );
+                (t0, n, enc_t, bytes) = (Instant::now(), 0, Duration::ZERO, 0);
+            }
         }
-        Ok(())
     });
     let frame_dt = Duration::from_millis(16); // ponytail: 60fps cap; capture itself (~20ms) is the real limit
     loop {
@@ -121,10 +161,11 @@ fn client(addr: String, pin: String) -> Result<()> {
     let (_tx, mut rx) = net::connect(&addr, &pin)?.split();
     let (msg_tx, msg_rx) = mpsc::channel();
     thread::spawn(move || {
-        // JPEG decode here, off the UI thread
+        // H.264 decode here, off the UI thread
+        let mut dec = view::H264::new();
         while let Ok(m) = rx.recv() {
             let ev = match m {
-                Msg::Frame { jpeg, .. } => match view::decode(&jpeg) {
+                Msg::Frame { keyframe, data, .. } => match dec.decode(keyframe, &data) {
                     Some(i) => view::Ev::Frame(i),
                     None => continue,
                 },

@@ -126,7 +126,7 @@ mod tests {
         let c = connect(&addr, "1234").unwrap();
         let (mut stx, mut srx) = c.split();
         let (mut ltx, mut lrx) = h.join().unwrap().unwrap().split();
-        let m = Msg::Frame { w: 1, h: 2, jpeg: (0..300_000).map(|i| i as u8).collect() };
+        let m = Msg::Frame { w: 1, h: 2, keyframe: true, data: (0..300_000).map(|i| i as u8).collect() };
         // send on its own thread: 300 KB exceeds the Windows loopback buffer, so a same-thread send would block
         let m2 = m.clone();
         let w = std::thread::spawn(move || {
