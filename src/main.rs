@@ -2,6 +2,7 @@ mod capture;
 mod inject;
 mod net;
 mod proto;
+mod setup;
 mod view;
 
 use anyhow::Result;
@@ -38,12 +39,27 @@ enum Cmd {
         #[arg(long)]
         pin: String,
     },
+    /// Procedura guidata: installa le dipendenze esterne (con conferma)
+    Setup {
+        #[arg(long, value_enum)]
+        role: Option<setup::Role>,
+        /// salta le domande di conferma
+        #[arg(long)]
+        yes: bool,
+        /// stampa il piano senza scaricare/eseguire nulla
+        #[arg(long)]
+        dry_run: bool,
+        /// simula un altro OS (solo con --dry-run)
+        #[arg(long, hide = true)]
+        os: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Host { addr, pin, monitor, list, quality } => host(addr, pin, monitor, list, quality),
         Cmd::Client { addr, pin } => client(addr, pin),
+        Cmd::Setup { role, yes, dry_run, os } => setup::run(role, yes, dry_run, os),
     }
 }
 
