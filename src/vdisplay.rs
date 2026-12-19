@@ -174,6 +174,7 @@ pub fn fit(w: u32, h: u32) -> Result<()> {
         if let Some(new) = insert_resolution(&xml, w, h) {
             fs::write(VDD_XML, new).with_context(|| format!("cannot write {VDD_XML}"))?;
         }
+        println!("ricarico il driver display per {w}x{h}");
         reload()?;
         // the monitor is recreated under a new name: poll until the new one offers the mode
         let t = Instant::now();
