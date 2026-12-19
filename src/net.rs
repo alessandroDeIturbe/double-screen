@@ -15,6 +15,8 @@ use std::time::Duration;
 const MAX_MSG: usize = 16 << 20;
 /// Max plaintext per record, so ciphertext + tag fits the u16 length prefix.
 const CHUNK: usize = 65519; // Noise limit 65535 minus 16-byte tag
+/// Max wait for each handshake read.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Noise pattern: no static keys, authenticated only by the PIN-derived PSK.
 const PARAMS: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
 
@@ -53,6 +55,8 @@ fn get(s: &mut TcpStream) -> Result<Vec<u8>> {
 /// Two-message NN handshake; `init` = client side. A wrong PIN is detected by the responder.
 pub fn handshake(mut s: TcpStream, pin: &str, init: bool) -> Result<Conn> {
     s.set_nodelay(true)?;
+    // a silent peer must not hang the handshake (host stuck on a mute client, client on a busy host)
+    s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let k = psk(pin);
     let b = Builder::new(PARAMS.parse()?).psk(0, &k)?;
     let mut buf = [0; 1024];
@@ -66,6 +70,7 @@ pub fn handshake(mut s: TcpStream, pin: &str, init: bool) -> Result<Conn> {
         let n = hs.write_message(&[], &mut buf)?;
         put(&mut s, &buf[..n])?;
     }
+    s.set_read_timeout(None)?;
     // stateless mode: explicit nonces let Tx and Rx share the state from different threads
     Ok(Conn(s, Arc::new(hs.into_stateless_transport_mode()?)))
 }
@@ -87,9 +92,14 @@ pub fn dial(addr: &str) -> Result<TcpStream> {
 
 impl Conn {
     /// Splits into independent halves; the socket is cloned so each direction has its own handle.
+    pub fn try_split(self) -> Result<(Tx, Rx)> {
+        let r = self.0.try_clone()?;
+        Ok((Tx(self.0, self.1.clone(), 0), Rx(r, self.1, 0)))
+    }
+
+    /// Infallible wrapper kept for existing callers; prefer `try_split`.
     pub fn split(self) -> (Tx, Rx) {
-        let r = self.0.try_clone().expect("tcp clone");
-        (Tx(self.0, self.1.clone(), 0), Rx(r, self.1, 0))
+        self.try_split().expect("tcp clone")
     }
 }
 
@@ -117,6 +127,12 @@ impl Tx {
 }
 
 impl Rx {
+    /// Read timeout for `recv` (None = block forever), so a vanished host surfaces as an error.
+    /// The socket option is shared with the Tx clone, but sends are unaffected by read timeouts.
+    pub fn set_timeout(&self, t: Option<Duration>) -> Result<()> {
+        Ok(self.0.set_read_timeout(t)?)
+    }
+
     /// Reassembles one message from records; errors on oversize, bad decryption or trailing bytes.
     pub fn recv(&mut self) -> Result<Msg> {
         let mut plain = Vec::new();
@@ -173,5 +189,15 @@ mod tests {
         let h = std::thread::spawn(move || listen(&l, "1234").map(|c| c.0));
         assert!(handshake(dial(&addr).unwrap(), "9999", true).is_err());
         assert!(h.join().unwrap().is_err());
+    }
+
+    #[test]
+    // A peer that connects but never speaks must make the handshake fail with a timeout, not hang.
+    fn silent_peer_times_out() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _silent = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let t = std::time::Instant::now();
+        assert!(listen(&l, "1234").is_err());
+        assert!(t.elapsed() < Duration::from_secs(10));
     }
 }
