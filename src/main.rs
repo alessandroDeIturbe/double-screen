@@ -86,6 +86,28 @@ fn dpi_aware() {
     unsafe { SetProcessDpiAwarenessContext(-4) };
 }
 
+/// A mirror nobody touches would let the display sleep. Windows: keep screen and system awake (the flag is
+/// per thread, so call this from the thread that lives as long as the program). macOS: `caffeinate` tied to
+/// our pid, it exits with us. Linux: not handled.
+fn keep_awake() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetThreadExecutionState(flags: u32) -> u32;
+        }
+        // ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        unsafe { SetThreadExecutionState(0x8000_0003) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id().to_string();
+        if std::process::Command::new("caffeinate").args(["-d", "-i", "-w", &pid]).spawn().is_err() {
+            eprintln!("caffeinate non disponibile: lo schermo potrebbe spegnersi");
+        }
+    }
+}
+
 fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, stats: bool) -> Result<()> {
     #[cfg(windows)]
     dpi_aware();
@@ -95,6 +117,7 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
         }
         return Ok(());
     }
+    keep_awake();
     let pin = pin.unwrap_or_else(|| {
         use std::hash::{BuildHasher, RandomState};
         format!("{:06}", RandomState::new().hash_one(0u8) % 1_000_000)
@@ -173,6 +196,7 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
 }
 
 fn client(addr: String, pin: String) -> Result<()> {
+    keep_awake();
     let (_tx, mut rx) = net::connect(&addr, &pin)?.split();
     let (msg_tx, msg_rx) = mpsc::channel();
     thread::spawn(move || {
