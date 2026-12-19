@@ -4,7 +4,6 @@
 //! the file and the pipe are both reachable by a normal user. The mode is then selected with the regular
 //! display API and saved to the registry, so Windows keeps it across display reconfigurations (a mode set
 //! without saving was silently reverted once).
-use crate::capture;
 use anyhow::{Context, Result, bail};
 use std::{
     ffi::c_void,
@@ -77,7 +76,23 @@ struct DevMode {
 unsafe extern "system" {
     fn EnumDisplaySettingsW(device: *const u16, mode: u32, dm: *mut DevMode) -> i32;
     fn ChangeDisplaySettingsExW(device: *const u16, dm: *mut DevMode, hwnd: *mut c_void, flags: u32, param: *mut c_void) -> i32;
+    fn EnumDisplayDevicesW(device: *const u16, i: u32, dd: *mut DisplayDevice, flags: u32) -> i32;
 }
+
+/// DISPLAY_DEVICEW: one display source, with the hardware id of the adapter driving it.
+#[repr(C)]
+struct DisplayDevice {
+    size: u32,
+    name: [u16; 32],
+    string: [u16; 128],
+    flags: u32,
+    id: [u16; 128],
+    key: [u16; 128],
+}
+// DISPLAY_DEVICEW.flags bit: the source is part of the desktop
+const ATTACHED_TO_DESKTOP: u32 = 0x1;
+/// Hardware id of the Virtual Display Driver (same as `setup::HWID`).
+const HWID: &str = r"Root\MttVDD";
 
 /// NUL-terminated UTF-16 for the Win32 wide-string APIs.
 fn wide(s: &str) -> Vec<u16> {
@@ -112,15 +127,45 @@ fn current(dev: &str) -> Option<(u32, u32)> {
     (unsafe { EnumDisplaySettingsW(d.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } != 0).then_some((dm.w, dm.h))
 }
 
-/// Device name of the virtual monitor: the last non-primary one, the same pick as `capture::Capturer`.
-/// None when there is no secondary monitor (the host is mirroring the primary).
-fn virtual_device() -> Option<String> {
-    capture::list_monitors().ok()?.into_iter().filter(|m| !m.primary).last().map(|m| m.name)
+/// Device name (\\.\DISPLAYn) of the monitor driven by the Virtual Display Driver, picked by the adapter's
+/// hardware id: never a physical monitor, and still found after a reload renames it. None when it is off.
+pub fn virtual_device() -> Option<String> {
+    let s = |w: &[u16]| String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())]);
+    let mut found = None;
+    for i in 0.. {
+        // SAFETY: DisplayDevice is plain integers and arrays; all-zero is valid
+        let mut dd: DisplayDevice = unsafe { std::mem::zeroed() };
+        dd.size = size_of::<DisplayDevice>() as u32;
+        // SAFETY: null device = enumerate the sources; `dd` is a valid DISPLAY_DEVICEW
+        if unsafe { EnumDisplayDevicesW(ptr::null(), i, &mut dd, 0) } == 0 {
+            break;
+        }
+        if dd.flags & ATTACHED_TO_DESKTOP != 0 && s(&dd.id).to_lowercase().starts_with(&HWID.to_lowercase()) {
+            found = Some(s(&dd.name));
+        }
+    }
+    found
 }
 
-/// PnP instance id of the Virtual Display Driver device. While it is enabled Windows shows an extra monitor,
-/// so we enable it only while the host runs.
+/// Fallback PnP instance id of the Virtual Display Driver device, when pnputil cannot tell us.
+/// While it is enabled Windows shows an extra monitor, so we enable it only while the host runs.
 const VDD_DEVICE: &str = r"ROOT\DISPLAY\0000";
+
+/// Instance id of the driver's device, looked up by hardware id. pnputil prints localized labels, so the
+/// value is taken by shape: the first one with a backslash (the instance id comes first in each entry).
+fn instance_id() -> String {
+    std::process::Command::new("pnputil")
+        .args(["/enum-devices", "/deviceid", HWID])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+                .find(|v| v.contains('\\'))
+        })
+        .unwrap_or_else(|| VDD_DEVICE.to_string())
+}
 
 #[repr(C)]
 struct ShellExecuteInfo {
@@ -159,7 +204,7 @@ fn set_device(enable: bool) -> Result<()> {
     let verb = wide("runas");
     let file = wide("pnputil.exe");
     let flag = if enable { "/enable-device" } else { "/disable-device" };
-    let params = wide(&format!("{flag} \"{VDD_DEVICE}\""));
+    let params = wide(&format!("{flag} \"{}\"", instance_id()));
     let mut info = ShellExecuteInfo {
         size: std::mem::size_of::<ShellExecuteInfo>() as u32,
         mask: 0x40, // SEE_MASK_NOCLOSEPROCESS: we need the handle to wait for the exit code
@@ -204,8 +249,13 @@ fn switch_off() {
     }
 }
 
-/// Console closed or Ctrl+C: hide the virtual monitor before the process goes away.
-unsafe extern "system" fn on_console_event(_kind: u32) -> i32 {
+/// Ctrl+C / Ctrl+Break: hide the virtual monitor before the process goes away. Close, logoff and shutdown
+/// are left to Windows: the process is killed before the permission prompt could be answered.
+unsafe extern "system" fn on_console_event(kind: u32) -> i32 {
+    // 0 = CTRL_C_EVENT, 1 = CTRL_BREAK_EVENT; FALSE passes the rest to the next handler
+    if kind > 1 {
+        return 0;
+    }
     switch_off();
     std::process::exit(0)
 }
@@ -223,7 +273,13 @@ impl Drop for Monitor {
 pub fn start() -> Result<Monitor> {
     set_device(true).context("attivazione del monitor virtuale")?;
     OFF.store(false, std::sync::atomic::Ordering::SeqCst);
-    unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) };
+    // guard first: if the monitor never shows up, dropping it switches the device off again
+    let mon = Monitor;
+    static HANDLER: std::sync::Once = std::sync::Once::new();
+    // SAFETY: plain function pointer, valid for the whole process
+    HANDLER.call_once(|| unsafe {
+        SetConsoleCtrlHandler(Some(on_console_event), 1);
+    });
     let t0 = Instant::now();
     while virtual_device().is_none() {
         if t0.elapsed() > RELOAD_WAIT {
@@ -231,7 +287,7 @@ pub fn start() -> Result<Monitor> {
         }
         thread::sleep(Duration::from_millis(300));
     }
-    Ok(Monitor)
+    Ok(mon)
 }
 
 /// The XML with a `<resolution>` for w x h at the top of the list, or None when it already has one
@@ -315,7 +371,9 @@ pub fn fit(w: u32, h: u32) -> Result<()> {
 fn add_and_reload(w: u32, h: u32) -> Result<String> {
     let xml = fs::read_to_string(VDD_XML).with_context(|| format!("cannot read {VDD_XML}"))?;
     if let Some(new) = insert_resolution(&xml, w, h) {
-        fs::write(VDD_XML, new).with_context(|| format!("cannot write {VDD_XML}"))?;
+        // temp file + rename (replaces): the driver never reads a half-written file
+        let tmp = format!("{VDD_XML}.tmp");
+        fs::write(&tmp, new).and_then(|_| fs::rename(&tmp, VDD_XML)).with_context(|| format!("cannot write {VDD_XML}"))?;
     }
     println!("ricarico il driver display per {w}x{h}");
     reload()?;
@@ -342,6 +400,7 @@ mod tests {
     fn devmode_layout_and_xml_insert() {
         // the record must match the 220 bytes Windows reads and writes
         assert_eq!(size_of::<DevMode>(), 220);
+        assert_eq!(size_of::<DisplayDevice>(), 840);
         let xml = "<resolutions>\r\n  <resolution>\r\n    <width>1920</width>\r\n    <height>1080</height>\r\n  </resolution>\r\n</resolutions>";
         // a size already listed (even with CRLF and other indentation) is left alone
         assert_eq!(insert_resolution(xml, 1920, 1080), None);
@@ -370,7 +429,9 @@ mod tests {
     #[test]
     #[ignore]
     fn fit_real_driver() {
-        let dev = virtual_device().expect("no virtual monitor: run `double-screen setup --role host`");
+        // switches the device on (permission prompt) and off again when `_mon` drops
+        let _mon = start().expect("virtual monitor: run `double-screen setup --role host`");
+        let dev = virtual_device().unwrap();
         let (w0, h0) = current(&dev).expect("current mode");
         fit(1366, 768).unwrap();
         let dev = virtual_device().unwrap();

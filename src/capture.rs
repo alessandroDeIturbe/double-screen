@@ -79,6 +79,12 @@ impl Capturer {
         let mon = match monitor_id {
             Some(id) => mons.into_iter().find(|m| m.id().ok() == Some(id)),
             None => {
+                // Windows: the only secondary that counts is the virtual display driver's, never a physical one
+                #[cfg(windows)]
+                let mons: Vec<_> = {
+                    let v = crate::vdisplay::virtual_device();
+                    mons.into_iter().filter(|m| m.is_primary().unwrap_or(false) || m.name().ok() == v).collect()
+                };
                 let (prim, sec): (Vec<_>, Vec<_>) =
                     mons.into_iter().partition(|m| m.is_primary().unwrap_or(false));
                 if sec.is_empty() {
@@ -96,7 +102,15 @@ impl Capturer {
     pub fn next_frame(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>> {
         let img = self.mon.capture_image()?;
         let (w, h) = (img.width(), img.height());
-        let buf = img.into_raw();
+        let mut buf = img.into_raw();
+        // YUV420 needs even sizes: an odd monitor loses its last column/row instead of ending the session
+        let (w, h) = if w % 2 + h % 2 == 0 {
+            (w, h)
+        } else {
+            let (ew, eh) = (w & !1, h & !1);
+            buf = buf.chunks_exact(w as usize * 4).take(eh as usize).flat_map(|r| &r[..ew as usize * 4]).copied().collect();
+            (ew, eh)
+        };
         let mut hs = DefaultHasher::new();
         hs.write(&buf); // ponytail: SipHash ~1GB/s, swap for xxhash if frame hashing shows in profile
         let hash = hs.finish();
