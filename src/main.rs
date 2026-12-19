@@ -159,7 +159,8 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
     if monitor.is_none() {
         match hello_rx.recv_timeout(Duration::from_secs(10)) {
             Ok((w, h)) => {
-                if let Err(e) = vdisplay::fit(w, h) {
+                // H.264 (YUV 4:2:0) needs even sizes; an odd window loses at most one pixel row/column
+                if let Err(e) = vdisplay::fit(w & !1, h & !1) {
                     eprintln!("risoluzione del monitor virtuale non adattata: {e:#}");
                 }
             }
