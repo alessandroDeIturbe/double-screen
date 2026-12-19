@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow, ensure};
 use openh264::{
-    encoder::{BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, RateControlMode, UsageType},
+    encoder::{BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, QpRange, RateControlMode, UsageType},
     formats::{RgbaSliceU8, YUVBuffer},
     OpenH264API,
 };
@@ -9,7 +9,9 @@ use std::hash::{DefaultHasher, Hasher};
 use xcap::Monitor;
 
 /// H.264 target bitrate. LAN has headroom: raise if text smears while scrolling.
-pub const BITRATE_BPS: u32 = 12_000_000;
+pub const BITRATE_BPS: u32 = 30_000_000;
+/// Max quantizer (lower = sharper). See the `.qp()` call in the encoder config.
+pub const MAX_QP: u8 = 26;
 
 pub struct MonitorInfo {
     pub id: u32,
@@ -117,6 +119,9 @@ impl H264 {
             .bitrate(BitRate::from_bps(BITRATE_BPS))
             .max_frame_rate(FrameRate::from_hz(60.0))
             .complexity(Complexity::Low)
+            // rate control da solo sceglieva un QP alto (testo sfocato a ~1 Mbit/s su 12 di budget):
+            // limito il quantizzatore, la LAN ha banda
+            .qp(QpRange::new(10, MAX_QP))
             .scene_change_detect(false) // IDR only when we ask: no surprise bitrate spikes
             // Encoder-side skipping could drop the last frame before the screen goes static
             // (nothing would resend it); the capture pipeline already drops frames when we lag.
