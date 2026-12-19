@@ -17,6 +17,9 @@ snow = "0.10.3"
 winit = "0.30.13"
 xcap = "0.10.2"
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 # GUI made the binary ~10 MB; LTO + stripped symbols bring it to ~6.6 MB
 [profile.release]
 lto = true
