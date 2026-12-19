@@ -337,7 +337,14 @@ fn stream(
     let tx = Arc::new(Mutex::new(tx));
     let tx_cur = tx.clone();
     thread::spawn(move || {
-        let Ok(cur) = capture::CursorReader::new(rect) else { return };
+        let cur = match capture::CursorReader::new(rect) {
+            Ok(c) => c,
+            Err(e) => {
+                // without it the client never shows a cursor (macOS: Accessibility permission may be missing)
+                eprintln!("cursore non leggibile, il client non lo vedra': {e:#}");
+                return;
+            }
+        };
         let mut last = None;
         let mut sent = Instant::now();
         loop {
