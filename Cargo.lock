@@ -1199,6 +1199,7 @@ dependencies = [
  "clap",
  "eframe",
  "enigo",
+ "objc2 0.6.5",
  "openh264",
  "postcard",
  "serde",

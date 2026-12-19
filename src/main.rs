@@ -10,6 +10,8 @@ mod proto;
 mod setup;
 #[cfg(windows)]
 mod vdisplay;
+#[cfg(target_os = "macos")]
+mod vdisplay_mac;
 mod view;
 
 use anyhow::{Result, bail};
@@ -279,7 +281,7 @@ fn stream(
     });
     // Make the virtual monitor exactly the client's size (or the fixed `size`), so the video is shown 1:1 on
     // any screen. Only for the monitor we pick ourselves (no --monitor): an explicit monitor is shared as it
-    // is. Windows only: elsewhere there is no virtual display yet (mirror).
+    // is. Windows here; macOS just below; elsewhere there is no virtual display (mirror).
     // The virtual monitor itself exists only while a client is connected: switched on here (Windows asks
     // permission), switched off when `_vmon` is dropped at the end of the session.
     #[cfg(windows)]
@@ -300,7 +302,29 @@ fn stream(
             Err(_) => eprintln!("il client non ha inviato la sua risoluzione: monitor lasciato com'e"),
         }
     }
-    #[cfg(not(windows))]
+    // macOS: a virtual display of the client's size is created for this session and shared by id;
+    // `_vmon` removes it when dropped. If it cannot be created, the usual pick (mirror) is used.
+    #[cfg(target_os = "macos")]
+    let (_vmon, monitor) = match monitor {
+        Some(m) => (None, Some(m)),
+        None => match size.map_or_else(|| hello_rx.recv_timeout(Duration::from_secs(10)), Ok) {
+            Ok((w, h)) => match vdisplay_mac::start(w & !1, h & !1) {
+                Ok(d) => {
+                    let id = d.id;
+                    (Some(d), Some(id))
+                }
+                Err(e) => {
+                    eprintln!("display virtuale non creato, condivido lo schermo principale (mirror): {e:#}");
+                    (None, None)
+                }
+            },
+            Err(_) => {
+                eprintln!("il client non ha inviato la sua risoluzione: condivido lo schermo principale (mirror)");
+                (None, None)
+            }
+        },
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (hello_rx, size);
     // created after the resize: the monitor id/rect can change when the driver reloads
     let mut cap = capture::Capturer::new(monitor)?;
