@@ -6,6 +6,8 @@ mod capture;
 mod net;
 mod proto;
 mod setup;
+#[cfg(windows)]
+mod vdisplay;
 mod view;
 
 use anyhow::Result;
@@ -133,11 +135,42 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
         // std-only randomness (RandomState is seeded by the OS); 6 digits, not a secret-grade generator
         format!("{:06}", RandomState::new().hash_one(0u8) % 1_000_000)
     });
+    println!("PIN: {pin}  in ascolto su {addr}");
+    let (tx, mut rx) = net::listen(&addr, &pin)?.split();
+    println!("client connesso");
+
+    // The client reports its screen size once (`Msg::Hello`). The reader thread then keeps draining the
+    // stream: nothing else is expected, but an unread socket must not back up.
+    let (hello_tx, hello_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut hello_tx = Some(hello_tx);
+        while let Ok(m) = rx.recv() {
+            if let Msg::Hello { w, h } = m {
+                if let Some(t) = hello_tx.take() {
+                    let _ = t.send((w, h));
+                }
+            }
+        }
+    });
+    // Make the virtual monitor exactly the client's size, so the video is shown 1:1 on any screen. Only for
+    // the monitor we pick ourselves (no --monitor): an explicit monitor is shared as it is. Windows only:
+    // elsewhere there is no virtual display yet (mirror).
+    #[cfg(windows)]
+    if monitor.is_none() {
+        match hello_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok((w, h)) => {
+                if let Err(e) = vdisplay::fit(w, h) {
+                    eprintln!("risoluzione del monitor virtuale non adattata: {e:#}");
+                }
+            }
+            Err(_) => eprintln!("il client non ha inviato la sua risoluzione: monitor lasciato com'e"),
+        }
+    }
+    #[cfg(not(windows))]
+    drop(hello_rx);
+    // created after the resize: the monitor id/rect can change when the driver reloads
     let mut cap = capture::Capturer::new(monitor)?;
     let rect = cap.rect();
-    println!("PIN: {pin}  in ascolto su {addr}");
-    let (tx, _rx) = net::listen(&addr, &pin)?.split(); // display only: nothing is read from the client
-    println!("client connesso");
 
     // Pipeline: capture (here) -> encode+send thread; cursor in its own thread at ~125 Hz.
     // The rendezvous channel (0) caps queueing: capture waits instead of building a stale backlog.
@@ -220,8 +253,14 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
 /// which owns the main thread (winit requires it on some platforms).
 fn client(addr: String, pin: String) -> Result<()> {
     keep_awake();
-    // _tx unused: the client never sends
-    let (_tx, mut rx) = net::connect(&addr, &pin)?.split();
+    let (mut tx, mut rx) = net::connect(&addr, &pin)?.split();
+    // the window reports its size here once; the only thing the client ever sends
+    let (hello_tx, hello_rx) = mpsc::channel();
+    thread::spawn(move || {
+        if let Ok((w, h)) = hello_rx.recv() {
+            let _ = tx.send(&Msg::Hello { w, h });
+        }
+    });
     let (msg_tx, msg_rx) = mpsc::channel();
     thread::spawn(move || {
         // H.264 decode here, off the UI thread, so a slow decode never freezes the window
@@ -234,6 +273,8 @@ fn client(addr: String, pin: String) -> Result<()> {
                     None => continue,
                 },
                 Msg::Cursor(c) => view::Ev::Cursor(c),
+                // client -> host only; a host never sends it
+                Msg::Hello { .. } => continue,
             };
             if msg_tx.send(ev).is_err() {
                 break;
@@ -241,6 +282,6 @@ fn client(addr: String, pin: String) -> Result<()> {
         }
         eprintln!("connessione chiusa");
     });
-    view::run(msg_rx)
+    view::run(msg_rx, hello_tx)
 }
 

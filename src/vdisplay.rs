@@ -1,0 +1,227 @@
+//! Windows host: makes the virtual monitor exactly as big as the client's screen.
+//! The Virtual Display Driver only offers the modes listed in its XML file, so a size it does not know is
+//! added to that file and the driver is told to reload through its control pipe. No admin rights are needed:
+//! the file and the pipe are both reachable by a normal user. The mode is then selected with the regular
+//! display API and saved to the registry, so Windows keeps it across display reconfigurations (a mode set
+//! without saving was silently reverted once).
+use crate::capture;
+use anyhow::{Context, Result, bail};
+use std::{
+    ffi::c_void,
+    fs,
+    io::Write,
+    ptr,
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Settings file of the driver (created by `setup`).
+const VDD_XML: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
+/// Control pipe of the driver; the text "RELOAD_DRIVER" makes it re-read the XML and recreate the monitor.
+const VDD_PIPE: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
+/// The driver offers every resolution at several rates (60..240); 60 is plenty for a mirrored desktop.
+const HZ: u32 = 60;
+/// How long to wait for the recreated monitor to show up after a driver reload.
+const RELOAD_WAIT: Duration = Duration::from_secs(15);
+
+// EnumDisplaySettings index meaning "the mode in use now"
+const ENUM_CURRENT_SETTINGS: u32 = 0xFFFF_FFFF;
+// DEVMODE.fields bits: which of width, height and frequency are being set
+const DM_PELSWIDTH: u32 = 0x0008_0000;
+const DM_PELSHEIGHT: u32 = 0x0010_0000;
+const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+// ChangeDisplaySettingsEx flag: store the mode in the registry
+const CDS_UPDATEREGISTRY: u32 = 0x1;
+
+/// DEVMODEW, the Win32 display-mode record (220 bytes). Only size, width, height, frequency and `fields`
+/// matter here; the rest exists so the layout matches what Windows reads and writes.
+#[repr(C)]
+struct DevMode {
+    name: [u16; 32],
+    spec: u16,
+    driver: u16,
+    size: u16,
+    extra: u16,
+    fields: u32,
+    pos_x: i32,
+    pos_y: i32,
+    orientation: u32,
+    fixed_output: u32,
+    color: i16,
+    duplex: i16,
+    y_res: i16,
+    tt_option: i16,
+    collate: i16,
+    form: [u16; 32],
+    log_pixels: u16,
+    bits_per_pel: u32,
+    w: u32,
+    h: u32,
+    flags: u32,
+    hz: u32,
+    icm_method: u32,
+    icm_intent: u32,
+    media: u32,
+    dither: u32,
+    reserved1: u32,
+    reserved2: u32,
+    pan_w: u32,
+    pan_h: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn EnumDisplaySettingsW(device: *const u16, mode: u32, dm: *mut DevMode) -> i32;
+    fn ChangeDisplaySettingsExW(device: *const u16, dm: *mut DevMode, hwnd: *mut c_void, flags: u32, param: *mut c_void) -> i32;
+}
+
+/// NUL-terminated UTF-16 for the Win32 wide-string APIs.
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Zeroed record with the size field Windows requires before it fills it in.
+fn new_devmode() -> DevMode {
+    // SAFETY: DevMode is plain integers and arrays; all-zero is a valid value
+    let mut dm: DevMode = unsafe { std::mem::zeroed() };
+    dm.size = size_of::<DevMode>() as u16;
+    dm
+}
+
+/// Every (width, height, hertz) the device offers.
+fn modes(dev: &str) -> Vec<(u32, u32, u32)> {
+    let d = wide(dev);
+    let mut out = Vec::new();
+    let mut dm = new_devmode();
+    // SAFETY: `d` is NUL-terminated and outlives the call; `dm` is a valid DEVMODEW
+    while unsafe { EnumDisplaySettingsW(d.as_ptr(), out.len() as u32, &mut dm) } != 0 {
+        out.push((dm.w, dm.h, dm.hz));
+    }
+    out
+}
+
+/// Size of the mode in use on the device.
+fn current(dev: &str) -> Option<(u32, u32)> {
+    let d = wide(dev);
+    let mut dm = new_devmode();
+    // SAFETY: as in `modes`
+    (unsafe { EnumDisplaySettingsW(d.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } != 0).then_some((dm.w, dm.h))
+}
+
+/// Device name of the virtual monitor: the last non-primary one, the same pick as `capture::Capturer`.
+/// None when there is no secondary monitor (the host is mirroring the primary).
+fn virtual_device() -> Option<String> {
+    capture::list_monitors().ok()?.into_iter().filter(|m| !m.primary).last().map(|m| m.name)
+}
+
+/// The XML with a `<resolution>` for w x h at the top of the list, or None when it already has one
+/// (whitespace-insensitive, so CRLF or different indentation still match) or has no list.
+fn insert_resolution(xml: &str, w: u32, h: u32) -> Option<String> {
+    let compact: String = xml.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains(&format!("<width>{w}</width><height>{h}</height>")) {
+        return None;
+    }
+    let tag = "<resolutions>";
+    let at = xml.find(tag)? + tag.len();
+    let block = format!(
+        "\n        <resolution>\n            <width>{w}</width>\n            <height>{h}</height>\n            <refresh_rate>{HZ}</refresh_rate>\n        </resolution>"
+    );
+    Some(format!("{}{}{}", &xml[..at], block, &xml[at..]))
+}
+
+/// Asks the driver to re-read its XML; it recreates the monitor, which comes back under a new device name.
+fn reload() -> Result<()> {
+    let mut pipe = fs::OpenOptions::new()
+        .write(true)
+        .open(VDD_PIPE)
+        .context("driver control pipe not found: is the virtual display driver installed (double-screen setup)?")?;
+    // the driver reads UTF-16
+    let msg: Vec<u8> = "RELOAD_DRIVER".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    pipe.write_all(&msg)?;
+    Ok(())
+}
+
+/// Selects w x h on the device and saves it to the registry.
+fn set_mode(dev: &str, w: u32, h: u32) -> Result<()> {
+    if current(dev) == Some((w, h)) {
+        return Ok(());
+    }
+    let d = wide(dev);
+    let mut dm = new_devmode();
+    // start from the current mode so everything but the size (position, depth) stays as it is
+    // SAFETY: as in `modes`
+    if unsafe { EnumDisplaySettingsW(d.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
+        bail!("cannot read the current mode of {dev}");
+    }
+    (dm.w, dm.h, dm.hz) = (w, h, HZ);
+    dm.fields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    // SAFETY: valid NUL-terminated name and DEVMODEW; null window and parameter are allowed
+    let r = unsafe { ChangeDisplaySettingsExW(d.as_ptr(), &mut dm, ptr::null_mut(), CDS_UPDATEREGISTRY, ptr::null_mut()) };
+    if r != 0 {
+        bail!("ChangeDisplaySettingsEx({dev}, {w}x{h}) returned {r}");
+    }
+    // give Windows a moment to apply the mode before capture starts
+    thread::sleep(Duration::from_secs(1));
+    Ok(())
+}
+
+/// Makes the virtual monitor w x h. Does nothing when there is no virtual monitor (mirror mode).
+/// A size the driver does not know is added to its XML and the driver reloaded first, which takes a few seconds.
+pub fn fit(w: u32, h: u32) -> Result<()> {
+    let Some(mut dev) = virtual_device() else { return Ok(()) };
+    if !modes(&dev).contains(&(w, h, HZ)) {
+        let xml = fs::read_to_string(VDD_XML).with_context(|| format!("cannot read {VDD_XML}"))?;
+        if let Some(new) = insert_resolution(&xml, w, h) {
+            fs::write(VDD_XML, new).with_context(|| format!("cannot write {VDD_XML}"))?;
+        }
+        reload()?;
+        // the monitor is recreated under a new name: poll until the new one offers the mode
+        let t = Instant::now();
+        dev = loop {
+            thread::sleep(Duration::from_millis(500));
+            if let Some(d) = virtual_device() {
+                if modes(&d).contains(&(w, h, HZ)) {
+                    break d;
+                }
+            }
+            if t.elapsed() > RELOAD_WAIT {
+                bail!("the driver did not offer {w}x{h} after reloading (size not supported?)");
+            }
+        };
+    }
+    set_mode(&dev, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devmode_layout_and_xml_insert() {
+        // the record must match the 220 bytes Windows reads and writes
+        assert_eq!(size_of::<DevMode>(), 220);
+        let xml = "<resolutions>\r\n  <resolution>\r\n    <width>1920</width>\r\n    <height>1080</height>\r\n  </resolution>\r\n</resolutions>";
+        // a size already listed (even with CRLF and other indentation) is left alone
+        assert_eq!(insert_resolution(xml, 1920, 1080), None);
+        // a new one goes first, the rest is untouched, and it is then recognised as present
+        let new = insert_resolution(xml, 2048, 1286).unwrap();
+        assert!(new.starts_with("<resolutions>\n        <resolution>\n            <width>2048</width>"));
+        assert!(new.ends_with(&xml["<resolutions>".len()..]));
+        assert_eq!(insert_resolution(&new, 2048, 1286), None);
+    }
+
+    /// Hardware test, run on purpose (`cargo test --release -- --ignored fit_real_driver`): needs the driver
+    /// installed. Takes a size the driver does not list yet, so it exercises XML edit + reload + mode change,
+    /// then returns to the size that was in use.
+    #[test]
+    #[ignore]
+    fn fit_real_driver() {
+        let dev = virtual_device().expect("no virtual monitor: run `double-screen setup --role host`");
+        let (w0, h0) = current(&dev).expect("current mode");
+        fit(1366, 768).unwrap();
+        let dev = virtual_device().unwrap();
+        assert_eq!(current(&dev), Some((1366, 768)));
+        fit(w0, h0).unwrap();
+        assert_eq!(current(&virtual_device().unwrap()), Some((w0, h0)));
+    }
+}

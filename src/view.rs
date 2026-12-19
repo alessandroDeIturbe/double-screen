@@ -5,7 +5,7 @@ use softbuffer::{Context, Surface};
 use std::{
     num::NonZeroU32,
     rc::Rc,
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::mpsc::{Receiver, Sender, TryRecvError},
     time::{Duration, Instant},
 };
 use winit::{
@@ -60,6 +60,11 @@ struct App {
     img: Option<Img>,
     // normalized 0..1 inside the video, None = host cursor outside the shared monitor
     cursor: Option<(f32, f32)>,
+    /// Where to report the window size once (see `about_to_wait`); None after it was sent.
+    hello: Option<Sender<(u32, u32)>>,
+    /// Last resize and window creation times: the size is reported only after it stopped changing.
+    size_since: Instant,
+    born: Instant,
 }
 
 /// Largest aspect-preserving rect (x, y, w, h) centered in the window (letterbox).
@@ -171,11 +176,14 @@ impl App {
 
 impl ApplicationHandler for App {
     /// Creates the window and softbuffer surface once; the host cursor is hidden because the video carries its own.
+    /// Starts fullscreen: the host sizes the virtual monitor to the window, so fullscreen is the size to match.
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.win.is_some() {
             return;
         }
-        let win = Rc::new(el.create_window(Window::default_attributes().with_title("double-screen")).unwrap());
+        let attrs = Window::default_attributes().with_title("double-screen").with_fullscreen(Some(Fullscreen::Borderless(None)));
+        let win = Rc::new(el.create_window(attrs).unwrap());
+        self.born = Instant::now();
         let ctx = Context::new(win.clone()).unwrap();
         self.surf = Some(Surface::new(&ctx, win.clone()).unwrap());
         win.set_cursor_visible(false); // the host cursor is drawn in the video
@@ -207,6 +215,21 @@ impl ApplicationHandler for App {
                 w.request_redraw();
             }
         }
+        // Tell the host our screen size, once. Fullscreen entry animates through several sizes, so wait
+        // until it has been stable for 500 ms; if fullscreen never happens, report after 3 s anyway.
+        if self.hello.is_some() {
+            if let Some(w) = self.win.clone() {
+                let s = w.inner_size();
+                let settled = self.size_since.elapsed() >= Duration::from_millis(500);
+                let ready = w.fullscreen().is_some() || self.born.elapsed() >= Duration::from_secs(3);
+                if settled && ready && s.width > 0 && s.height > 0 {
+                    if let Some(h) = self.hello.take() {
+                        eprintln!("risoluzione inviata all'host: {}x{}", s.width, s.height);
+                        let _ = h.send((s.width, s.height));
+                    }
+                }
+            }
+        }
         // ponytail: 8ms poll instead of an EventLoopProxy; switch if idle CPU matters.
         el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(8)));
     }
@@ -218,6 +241,7 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::Resized(sz) => {
                 eprintln!("finestra {}x{}", sz.width, sz.height);
+                self.size_since = Instant::now();
                 if let Some(w) = &self.win {
                     w.request_redraw();
                 }
@@ -241,9 +265,12 @@ impl ApplicationHandler for App {
 }
 
 /// Creates the window and blocks in the event loop until it closes or the decode thread ends.
-pub fn run(rx: Receiver<Ev>) -> anyhow::Result<()> {
+/// `hello` receives the window size in pixels once, when it is stable (the caller forwards it to the host).
+pub fn run(rx: Receiver<Ev>, hello: Sender<(u32, u32)>) -> anyhow::Result<()> {
     let el = EventLoop::new()?;
-    let mut app = App { rx, win: None, surf: None, img: None, cursor: None };
+    let now = Instant::now();
+    let mut app =
+        App { rx, win: None, surf: None, img: None, cursor: None, hello: Some(hello), size_since: now, born: now };
     el.run_app(&mut app)?;
     Ok(())
 }
