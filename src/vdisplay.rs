@@ -23,6 +23,10 @@ const VDD_PIPE: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
 const HZ: u32 = 60;
 /// How long to wait for the recreated monitor to show up after a driver reload.
 const RELOAD_WAIT: Duration = Duration::from_secs(15);
+/// A mode this close to the requested size is used as it is, without reloading the driver (a reload
+/// restarts its host process). The client's height moves by 32 px when the macOS menu bar slides in.
+const TOL_W: u32 = 16;
+const TOL_H: u32 = 64;
 
 // EnumDisplaySettings index meaning "the mode in use now"
 const ENUM_CURRENT_SETTINGS: u32 = 0xFFFF_FFFF;
@@ -165,32 +169,53 @@ fn set_mode(dev: &str, w: u32, h: u32) -> Result<()> {
     Ok(())
 }
 
-/// Makes the virtual monitor w x h. Does nothing when there is no virtual monitor (mirror mode).
-/// A size the driver does not know is added to its XML and the driver reloaded first, which takes a few seconds.
+/// The offered mode (at `HZ`) closest to w x h within `TOL_W` x `TOL_H`: smallest distance, and on a tie the
+/// bigger one. None when nothing is close enough.
+fn closest_mode(modes: &[(u32, u32, u32)], w: u32, h: u32) -> Option<(u32, u32)> {
+    modes
+        .iter()
+        .filter(|&&(_, _, hz)| hz == HZ)
+        .filter(|&&(mw, mh, _)| mw.abs_diff(w) <= TOL_W && mh.abs_diff(h) <= TOL_H)
+        .min_by_key(|&&(mw, mh, _)| (mw.abs_diff(w) + mh.abs_diff(h), std::cmp::Reverse(mw * mh)))
+        .map(|&(mw, mh, _)| (mw, mh))
+}
+
+/// Makes the virtual monitor w x h, or the closest mode the driver already offers (see `closest_mode`).
+/// Does nothing when there is no virtual monitor (mirror mode). Only when no offered mode is close enough
+/// is the size added to the driver's XML and the driver reloaded, which takes a few seconds.
 pub fn fit(w: u32, h: u32) -> Result<()> {
-    let Some(mut dev) = virtual_device() else { return Ok(()) };
-    if !modes(&dev).contains(&(w, h, HZ)) {
-        let xml = fs::read_to_string(VDD_XML).with_context(|| format!("cannot read {VDD_XML}"))?;
-        if let Some(new) = insert_resolution(&xml, w, h) {
-            fs::write(VDD_XML, new).with_context(|| format!("cannot write {VDD_XML}"))?;
+    let Some(dev) = virtual_device() else { return Ok(()) };
+    if let Some((mw, mh)) = closest_mode(&modes(&dev), w, h) {
+        if (mw, mh) != (w, h) {
+            println!("uso la modalita' {mw}x{mh} per {w}x{h}, senza ricaricare il driver");
         }
-        println!("ricarico il driver display per {w}x{h}");
-        reload()?;
-        // the monitor is recreated under a new name: poll until the new one offers the mode
-        let t = Instant::now();
-        dev = loop {
-            thread::sleep(Duration::from_millis(500));
-            if let Some(d) = virtual_device() {
-                if modes(&d).contains(&(w, h, HZ)) {
-                    break d;
-                }
-            }
-            if t.elapsed() > RELOAD_WAIT {
-                bail!("the driver did not offer {w}x{h} after reloading (size not supported?)");
-            }
-        };
+        return set_mode(&dev, mw, mh);
     }
+    let dev = add_and_reload(w, h)?;
     set_mode(&dev, w, h)
+}
+
+/// Adds w x h to the driver's XML, reloads the driver and returns the (new) device name once it offers the mode.
+fn add_and_reload(w: u32, h: u32) -> Result<String> {
+    let xml = fs::read_to_string(VDD_XML).with_context(|| format!("cannot read {VDD_XML}"))?;
+    if let Some(new) = insert_resolution(&xml, w, h) {
+        fs::write(VDD_XML, new).with_context(|| format!("cannot write {VDD_XML}"))?;
+    }
+    println!("ricarico il driver display per {w}x{h}");
+    reload()?;
+    // the monitor is recreated under a new name: poll until the new one offers the mode
+    let t = Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(500));
+        if let Some(d) = virtual_device() {
+            if modes(&d).contains(&(w, h, HZ)) {
+                return Ok(d);
+            }
+        }
+        if t.elapsed() > RELOAD_WAIT {
+            bail!("the driver did not offer {w}x{h} after reloading (size not supported?)");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -209,6 +234,18 @@ mod tests {
         assert!(new.starts_with("<resolutions>\n        <resolution>\n            <width>2048</width>"));
         assert!(new.ends_with(&xml["<resolutions>".len()..]));
         assert_eq!(insert_resolution(&new, 2048, 1286), None);
+
+        // near-size choice: the menu bar makes the client report 1254 instead of 1286 (32 px apart)
+        let offered = [(2048, 1286, 60), (2048, 1286, 120), (1920, 1080, 60), (2048, 1254, 60), (3024, 1964, 60)];
+        // exact match wins over a close one
+        assert_eq!(closest_mode(&offered, 2048, 1254), Some((2048, 1254)));
+        // without the exact one the 1286 mode is used, 32 px away; only the 60 Hz entries count
+        assert_eq!(closest_mode(&offered[..2], 2048, 1254), Some((2048, 1286)));
+        // 128 px off in height, or 40 px off in width: too far, a reload is needed
+        assert_eq!(closest_mode(&offered[..1], 2048, 1158), None);
+        assert_eq!(closest_mode(&offered[..1], 2008, 1286), None);
+        // a tie between two modes goes to the bigger one
+        assert_eq!(closest_mode(&[(2048, 1262, 60), (2048, 1294, 60)], 2048, 1278), Some((2048, 1294)));
     }
 
     /// Hardware test, run on purpose (`cargo test --release -- --ignored fit_real_driver`): needs the driver
