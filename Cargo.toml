@@ -1,0 +1,17 @@
+[package]
+name = "double-screen"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+enigo = "0.6.1"
+jpeg-encoder = "0.7.1"
+postcard = { version = "1.2.0", features = ["alloc"] }
+serde = { version = "1.0.230", features = ["derive"] }
+snow = "0.10.3"
+softbuffer = "0.4.8"
+winit = "0.30.13"
+xcap = "0.10.2"
+zune-jpeg = "0.5.17"
