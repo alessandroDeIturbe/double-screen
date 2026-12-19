@@ -3,12 +3,13 @@
 //! u16 BE length + ciphertext (so <= 65535); a message is u32 BE length + postcard bytes, cut into
 //! CHUNK-sized records. `Tx` is shared by host threads behind a Mutex; `Rx` is used by one client thread.
 use crate::proto::Msg;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use blake2::{Blake2s256, Digest};
 use snow::{Builder, StatelessTransportState};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Upper bound on one message (16 MiB): rejects absurd lengths before allocating.
 const MAX_MSG: usize = 16 << 20;
@@ -50,7 +51,7 @@ fn get(s: &mut TcpStream) -> Result<Vec<u8>> {
 }
 
 /// Two-message NN handshake; `init` = client side. A wrong PIN is detected by the responder.
-fn handshake(mut s: TcpStream, pin: &str, init: bool) -> Result<Conn> {
+pub fn handshake(mut s: TcpStream, pin: &str, init: bool) -> Result<Conn> {
     s.set_nodelay(true)?;
     let k = psk(pin);
     let b = Builder::new(PARAMS.parse()?).psk(0, &k)?;
@@ -69,15 +70,20 @@ fn handshake(mut s: TcpStream, pin: &str, init: bool) -> Result<Conn> {
     Ok(Conn(s, Arc::new(hs.into_stateless_transport_mode()?)))
 }
 
-/// Host side: binds, accepts exactly one connection, then handshakes (blocks until a client arrives).
-pub fn listen(addr: &str, pin: &str) -> Result<Conn> {
-    handshake(TcpListener::bind(addr)?.accept()?.0, pin, false)
+/// Host side: accepts exactly one connection on `l`, then handshakes (blocks until a client arrives).
+/// Returns the peer address too, so the host can say who is connected.
+pub fn listen(l: &TcpListener, pin: &str) -> Result<(Conn, SocketAddr)> {
+    let (s, peer) = l.accept()?;
+    Ok((handshake(s, pin, false)?, peer))
 }
 
-/// Client side: connects and handshakes.
-pub fn connect(addr: &str, pin: &str) -> Result<Conn> {
-    handshake(TcpStream::connect(addr)?, pin, true)
+/// Client side, step 1: opens the TCP connection, giving up after 5 s. Step 2 is `handshake(.., true)`;
+/// kept apart so an unreachable host can be told from a wrong PIN.
+pub fn dial(addr: &str) -> Result<TcpStream> {
+    let a = addr.to_socket_addrs()?.next().context("indirizzo non valido")?;
+    Ok(TcpStream::connect_timeout(&a, Duration::from_secs(5))?)
 }
+
 
 impl Conn {
     /// Splits into independent halves; the socket is cloned so each direction has its own handle.
@@ -88,6 +94,12 @@ impl Conn {
 }
 
 impl Tx {
+    /// Socket handle for closing the connection from another thread: `shutdown` unblocks a send stuck on a
+    /// full socket and ends every clone of the stream, so the peer sees the end.
+    pub fn closer(&self) -> Result<TcpStream> {
+        Ok(self.0.try_clone()?)
+    }
+
     /// Stream = u32 BE length + postcard bytes, cut into encrypted records.
     pub fn send(&mut self, m: &Msg) -> Result<()> {
         let body = postcard::to_allocvec(m)?;
@@ -139,10 +151,10 @@ mod tests {
     fn roundtrip_and_bad_pin() {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let addr = format!("127.0.0.1:{port}");
-        let a = addr.clone();
-        let h = std::thread::spawn(move || listen(&a, "1234"));
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let c = connect(&addr, "1234").unwrap();
+        // bind before connecting: no sleep needed, the backlog holds the connection
+        let l = TcpListener::bind(&addr).unwrap();
+        let h = std::thread::spawn(move || listen(&l, "1234").map(|c| c.0));
+        let c = handshake(dial(&addr).unwrap(), "1234", true).unwrap();
         let (mut stx, mut srx) = c.split();
         let (mut ltx, mut lrx) = h.join().unwrap().unwrap().split();
         let m = Msg::Frame { w: 1, h: 2, keyframe: true, data: (0..300_000).map(|i| i as u8).collect() };
@@ -157,10 +169,9 @@ mod tests {
         ltx.send(&Msg::Cursor(Some((0.5, 0.5)))).unwrap();
         assert_eq!(srx.recv().unwrap(), Msg::Cursor(Some((0.5, 0.5))));
 
-        let a = addr.clone();
-        let h = std::thread::spawn(move || listen(&a, "1234"));
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(connect(&addr, "9999").is_err());
+        let l = TcpListener::bind(&addr).unwrap();
+        let h = std::thread::spawn(move || listen(&l, "1234").map(|c| c.0));
+        assert!(handshake(dial(&addr).unwrap(), "9999", true).is_err());
         assert!(h.join().unwrap().is_err());
     }
 }

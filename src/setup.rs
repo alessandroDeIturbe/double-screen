@@ -38,7 +38,7 @@ pub struct Asset {
 }
 
 /// Must match the host's default listen port (main.rs).
-const PORT: u16 = 7878;
+pub const PORT: u16 = 7878;
 /// Hardware id of the virtual display device node (IddCx driver).
 const HWID: &str = r"Root\MttVDD";
 /// Windows Display device class, used when creating the device node.
@@ -152,6 +152,83 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Everything the wizard would do on this machine, computed without changing anything.
+/// Shared by the CLI wizard (`run`) and the GUI setup screen.
+pub struct Plan {
+    /// What the user gets on this os+role (one sentence).
+    pub note: &'static str,
+    /// Each dependency with a human label and its state: Some(true) present, Some(false) missing,
+    /// None = can't tell here (other OS simulated, or no check on this OS).
+    pub deps: Vec<(Dep, String, Option<bool>)>,
+    /// Dependencies not known to be present.
+    pub missing: Vec<Dep>,
+    /// The missing ones this wizard installs (Windows only); empty = nothing to install.
+    pub win: Vec<Dep>,
+    /// Pinned downloads and the exact elevated script, shown before consent.
+    pub dl: Vec<Asset>,
+    pub script: String,
+    /// Fresh temp dir (created only by `install`, removed on drop).
+    pub tmp: TempDir,
+}
+
+/// Builds the plan for `os` (may differ from the real OS only for display: states become None).
+pub fn plan(os: &str, role: Role) -> Result<Plan> {
+    let real_os = env::consts::OS;
+    let (deps, note) = deps(os, role)?;
+    let deps: Vec<_> = deps
+        .into_iter()
+        .map(|d| {
+            let label = match d {
+                Dep::VirtualDisplay => format!("driver display virtuale ({HWID})"),
+                Dep::Firewall => format!("regola firewall TCP {PORT} in ingresso"),
+                Dep::LinuxLibs => "librerie grafiche runtime".into(),
+            };
+            (d, label, if os != real_os { None } else { installed(d) })
+        })
+        .collect();
+    let missing: Vec<Dep> = deps.iter().filter(|d| d.2 != Some(true)).map(|d| d.0).collect();
+    // ponytail: only Windows installs anything today, so no sudo path; add with fase 5/6 backends
+    let win: Vec<Dep> = missing.iter().copied().filter(|d| os == "windows" && *d != Dep::LinuxLibs).collect();
+    let tmp = TempDir::new()?;
+    let (dl, script) =
+        if win.is_empty() { (vec![], String::new()) } else { windows_plan(&win, env::consts::ARCH, &tmp.0.to_string_lossy())? };
+    Ok(Plan { note, deps, missing, win, dl, script, tmp })
+}
+
+/// Runs the plan: downloads + verifies, runs the script elevated (UAC), then checks the result.
+/// `step(message, fraction 0..1)` reports progress. Returns the id of the new virtual monitor if one appeared.
+pub fn install(p: &Plan, step: &dyn Fn(&str, f32)) -> Result<Option<u32>> {
+    fs::create_dir(&p.tmp.0)?; // fails if it already exists: always a new dir
+    let before = monitor_ids();
+    let n = p.dl.len() as f32 + 2.0;
+    for (i, a) in p.dl.iter().enumerate() {
+        step(&format!("Download e verifica SHA-256: {}", a.file), i as f32 / n);
+        download_verified(a, &p.tmp.0)?;
+    }
+    let path = p.tmp.0.join("install.ps1");
+    fs::write(&path, &p.script)?;
+    step("Installazione (conferma la richiesta di Windows)", (n - 2.0) / n);
+    run_elevated(&path)?;
+    let mut new_monitor = None;
+    if p.win.contains(&Dep::VirtualDisplay) {
+        step("Attendo il nuovo monitor", (n - 1.0) / n);
+        new_monitor = wait_new_monitor(&before);
+        match new_monitor {
+            Some(id) => println!("OK: nuovo monitor virtuale id {id}"),
+            None if installed(Dep::VirtualDisplay) == Some(true) => println!(
+                "Driver installato ma nessun monitor nuovo visto: riavvia Windows o controlla \
+                 Gestione dispositivi -> Schede video, poi `double-screen host --list`."
+            ),
+            None => bail!("installazione driver non verificata: device {HWID} assente"),
+        }
+    }
+    if p.win.contains(&Dep::Firewall) && installed(Dep::Firewall) != Some(true) {
+        bail!("regola firewall non trovata dopo l'installazione");
+    }
+    step("Fatto", 1.0);
+    Ok(new_monitor)
+}
+
 /// Wizard entry: shows the plan, asks consent, downloads, verifies, installs elevated, then prints next steps.
 /// `os_override` is only honored with dry_run, because it cannot install for another OS.
 pub fn run(role: Option<Role>, yes: bool, dry_run: bool, os_override: Option<String>) -> Result<()> {
@@ -172,17 +249,9 @@ pub fn run(role: Option<Role>, yes: bool, dry_run: bool, os_override: Option<Str
             }
         },
     };
-    let (deps, note) = deps(os, role)?;
-    println!("\n{note}\n");
-
-    let mut missing = vec![];
-    for d in &deps {
-        let state = if os != real_os { None } else { installed(*d) };
-        let label = match d {
-            Dep::VirtualDisplay => format!("driver display virtuale ({HWID})"),
-            Dep::Firewall => format!("regola firewall TCP {PORT} in ingresso"),
-            Dep::LinuxLibs => "librerie grafiche runtime".into(),
-        };
+    let p = plan(os, role)?;
+    println!("\n{}\n", p.note);
+    for (_, label, state) in &p.deps {
         println!(
             "  - {label}: {}",
             match state {
@@ -191,19 +260,16 @@ pub fn run(role: Option<Role>, yes: bool, dry_run: bool, os_override: Option<Str
                 None => "non verificabile qui",
             }
         );
-        if state != Some(true) {
-            missing.push(*d);
-        }
     }
 
-    if missing.contains(&Dep::LinuxLibs) && os == real_os {
+    if p.missing.contains(&Dep::LinuxLibs) && os == real_os {
         println!("\nLibrerie mancanti (non le installo; Debian/Ubuntu / Fedora):");
         for (lib, pkg) in missing_linux_libs() {
             println!("  {lib}  ->  {pkg}");
         }
         println!("Serve X11 (libX*) oppure Wayland (libwayland-client) + libxkbcommon.");
     }
-    if missing.contains(&Dep::Firewall) && os == "linux" {
+    if p.missing.contains(&Dep::Firewall) && os == "linux" {
         println!(
             "\nFirewall Linux (non modifico nulla). Se attivo, apri la porta sulla rete di casa:\n  \
              sudo ufw allow from 192.168.0.0/16 to any port {PORT} proto tcp\n  \
@@ -211,25 +277,22 @@ pub fn run(role: Option<Role>, yes: bool, dry_run: bool, os_override: Option<Str
         );
     }
 
-    // ponytail: only Windows installs anything today, so no sudo path; add with fase 5/6 backends
-    let win: Vec<Dep> = missing.iter().copied().filter(|d| os == "windows" && *d != Dep::LinuxLibs).collect();
     let mut new_monitor = None;
-    if !win.is_empty() {
-        let tmp = TempDir::new(!dry_run)?;
-        let (dl, script) = windows_plan(&win, arch, &tmp.0.to_string_lossy())?;
+    if !p.win.is_empty() {
         println!("\n=== Cosa succede ===");
-        for a in &dl {
+        for a in &p.dl {
             println!("Scarico {} v{}\n  URL:    {}\n  SHA256: {}", a.name, a.version, a.url, a.sha256);
         }
-        println!("Cartella temporanea nuova: {} (rimossa alla fine)", tmp.0.display());
-        if win.contains(&Dep::Firewall) {
+        println!("Cartella temporanea nuova: {} (rimossa alla fine)", p.tmp.0.display());
+        if p.win.contains(&Dep::Firewall) {
             println!("Regola firewall: '{RULE}', TCP {PORT} in ingresso, solo profilo Privato.");
         }
         println!(
             "Eseguito CON PRIVILEGI DI AMMINISTRATORE (prompt UAC, PowerShell Start-Process -Verb RunAs), script esatto:\n\
-             ----\n{script}----"
+             ----\n{}----",
+            p.script
         );
-        if win.contains(&Dep::VirtualDisplay) {
+        if p.win.contains(&Dep::VirtualDisplay) {
             println!("Windows puo chiedere se fidarti dell'editore 'SignPath Foundation': decidi tu.");
         }
         if dry_run {
@@ -237,27 +300,7 @@ pub fn run(role: Option<Role>, yes: bool, dry_run: bool, os_override: Option<Str
         } else if !yes && !matches!(ask("\nProcedo? [y/N]: ")?.as_str(), "y" | "yes" | "s" | "si") {
             println!("Annullato, nulla modificato.");
         } else {
-            let before = monitor_ids();
-            for a in &dl {
-                download_verified(a, &tmp.0)?;
-            }
-            let path = tmp.0.join("install.ps1");
-            fs::write(&path, &script)?;
-            run_elevated(&path)?;
-            if win.contains(&Dep::VirtualDisplay) {
-                new_monitor = wait_new_monitor(&before);
-                match new_monitor {
-                    Some(id) => println!("OK: nuovo monitor virtuale id {id}"),
-                    None if installed(Dep::VirtualDisplay) == Some(true) => println!(
-                        "Driver installato ma nessun monitor nuovo visto: riavvia Windows o controlla \
-                         Gestione dispositivi -> Schede video, poi `double-screen host --list`."
-                    ),
-                    None => bail!("installazione driver non verificata: device {HWID} assente"),
-                }
-            }
-            if win.contains(&Dep::Firewall) && installed(Dep::Firewall) != Some(true) {
-                bail!("regola firewall non trovata dopo l'installazione");
-            }
+            new_monitor = install(&p, &|_, _| {})?;
         }
     }
 
@@ -282,7 +325,7 @@ pub fn run(role: Option<Role>, yes: bool, dry_run: bool, os_override: Option<Str
 }
 
 /// None = can't tell on this OS.
-fn installed(d: Dep) -> Option<bool> {
+pub fn installed(d: Dep) -> Option<bool> {
     let ok = |c: &mut Command| c.output().map(|o| o.status.success()).ok();
     match d {
         Dep::VirtualDisplay if cfg!(windows) => ok(Command::new("powershell").args([
@@ -365,7 +408,7 @@ fn wait_new_monitor(before: &[u32]) -> Option<u32> {
 }
 
 /// Local LAN IP via routing table (UDP connect sends no packets).
-fn local_ip() -> Option<String> {
+pub fn local_ip() -> Option<String> {
     let s = UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("192.0.2.1:9").ok()?; // TEST-NET-1, never contacted
     Some(s.local_addr().ok()?.ip().to_string())
@@ -381,16 +424,12 @@ fn ask(q: &str) -> Result<String> {
 }
 
 /// Fresh temp dir, removed on drop (also on error paths).
-struct TempDir(PathBuf);
+pub struct TempDir(pub PathBuf);
 impl TempDir {
-    /// Unique path (pid + nanos). `create = false` only reserves the name, for --dry-run.
-    fn new(create: bool) -> Result<Self> {
+    /// Unique path (pid + nanos). Only reserves the name: `install` creates it.
+    fn new() -> Result<Self> {
         let n = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let p = env::temp_dir().join(format!("double-screen-setup-{}-{n}", std::process::id()));
-        if create {
-            fs::create_dir(&p)?; // fails if it already exists: always a new dir
-        }
-        Ok(Self(p))
+        Ok(Self(env::temp_dir().join(format!("double-screen-setup-{}-{n}", std::process::id()))))
     }
 }
 impl Drop for TempDir {

@@ -7,12 +7,17 @@ edition = "2024"
 anyhow = "1.0.105"
 blake2 = "0.11"
 clap = { version = "4.6.10", features = ["derive"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "accesskit", "default_fonts", "x11", "wayland"] }
 enigo = "0.6.1"
 openh264 = "0.9.10"
 postcard = { version = "1.2.0", features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11"
 snow = "0.10.3"
-softbuffer = "0.4.8"
 winit = "0.30.13"
 xcap = "0.10.2"
+
+# GUI made the binary ~10 MB; LTO + stripped symbols bring it to ~6.6 MB
+[profile.release]
+lto = true
+strip = true

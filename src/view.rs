@@ -1,20 +1,15 @@
-//! Client: shows decoded frames (display only, no input forwarded). Runs on main thread.
-//! Last stage of the client pipeline: `Ev` events arrive from the decode thread (see main.rs) over a channel;
-//! the host cursor is drawn here as a sprite, since the video does not contain it.
-use softbuffer::{Context, Surface};
+//! Client: shows decoded frames (display only, no input forwarded). Drawn by egui as a texture on the main
+//! thread, both for `double-screen client` and the GUI. Last stage of the client pipeline: `Ev` events arrive
+//! from the decode thread (see main.rs) over a channel; the host cursor is drawn here as a sprite, since the
+//! video does not contain it.
+use crate::ClientStream;
+use eframe::egui::{
+    self, Align2, Color32, ColorImage, CursorIcon, FontId, Key, Rect, TextureHandle, TextureOptions, ViewportCommand,
+    pos2, vec2,
+};
 use std::{
-    num::NonZeroU32,
-    rc::Rc,
     sync::mpsc::{Receiver, Sender, TryRecvError},
     time::{Duration, Instant},
-};
-use winit::{
-    application::ApplicationHandler,
-    dpi::PhysicalSize,
-    event::{ElementState, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::{Key, NamedKey},
-    window::{Fullscreen, Window, WindowId},
 };
 use openh264::{decoder::Decoder, formats::YUVSource};
 
@@ -52,19 +47,26 @@ pub enum Ev {
     Cursor(Option<(f32, f32)>),
 }
 
-/// Window state: latest image and cursor, redrawn when events arrive.
-struct App {
+/// Video screen state: latest picture (as a texture) and cursor.
+pub struct Video {
     rx: Receiver<Ev>,
-    win: Option<Rc<Window>>,
-    surf: Option<Surface<Rc<Window>, Rc<Window>>>,
-    img: Option<Img>,
+    tex: Option<TextureHandle>,
+    arrow: Option<TextureHandle>,
+    /// Picture size in pixels (0 until the first frame).
+    size: [usize; 2],
     // normalized 0..1 inside the video, None = host cursor outside the shared monitor
     cursor: Option<(f32, f32)>,
-    /// Where to report the window size once (see `about_to_wait`); None after it was sent.
+    /// Where to report the window size once; None after it was sent.
     hello: Option<Sender<(u32, u32)>>,
-    /// Last resize and window creation times: the size is reported only after it stopped changing.
+    /// Last seen window size and since when: the size is reported only after it stopped changing.
+    px: (u32, u32),
     size_since: Instant,
     born: Instant,
+    /// Fullscreen requested once the window is visible (macOS ignores it on the hidden window eframe creates).
+    fs_asked: bool,
+    /// HUD: host address and handshake round trip.
+    host: String,
+    rtt: Duration,
 }
 
 /// Largest aspect-preserving rect (x, y, w, h) centered in the window (letterbox).
@@ -113,166 +115,141 @@ impl H264 {
     }
 }
 
-impl App {
-    /// Video rect inside the current window, None until a frame and window exist.
-    fn rect(&self) -> Option<(f64, f64, f64, f64)> {
-        let (win, img) = (self.win.as_ref()?, self.img.as_ref()?);
-        let s = win.inner_size();
-        Some(video_rect(s.width as f64, s.height as f64, img.w as f64, img.h as f64))
+impl Video {
+    pub fn new(s: ClientStream, host: String, rtt: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            rx: s.rx,
+            tex: None,
+            arrow: None,
+            size: [0, 0],
+            cursor: None,
+            hello: Some(s.hello),
+            px: (0, 0),
+            size_since: now,
+            born: now,
+            fs_asked: false,
+            host,
+            rtt,
+        }
     }
 
-    /// Software render: clear, nearest-neighbor scale the video into the letterbox, then draw the cursor.
-    fn draw(&mut self) {
-        let Some(win) = self.win.clone() else { return };
-        let PhysicalSize { width, height } = win.inner_size();
-        let (Some(nw), Some(nh)) = (NonZeroU32::new(width), NonZeroU32::new(height)) else { return };
-        let rect = self.rect();
-        let Some(surf) = self.surf.as_mut() else { return };
-        if surf.resize(nw, nh).is_err() {
-            return;
-        }
-        let Ok(mut buf) = surf.buffer_mut() else { return };
-        buf.fill(0);
-        if let (Some(img), Some((rx, ry, rw, rh))) = (&self.img, rect) {
-            let (x0, y0) = (rx as usize, ry as usize);
-            let dw = (rw as usize).min(width as usize - x0);
-            let dh = (rh as usize).min(height as usize - y0);
-            // ponytail: nearest-neighbor scaling, add bilinear if quality matters.
-            // Column map computed once per draw: no per-pixel division.
-            let xs: Vec<usize> = (0..dw).map(|x| (x * img.w / dw).min(img.w - 1) * 3).collect();
-            for y in 0..dh {
-                let sy = (y * img.h / dh).min(img.h - 1);
-                let src = &img.rgb[sy * img.w * 3..][..img.w * 3];
-                let row = &mut buf[(y0 + y) * width as usize + x0..][..dw];
-                for (p, &i) in row.iter_mut().zip(&xs) {
-                    *p = (src[i] as u32) << 16 | (src[i + 1] as u32) << 8 | src[i + 2] as u32;
-                }
-            }
-            if let Some((cx, cy)) = self.cursor {
-                // sprite scaled by the window scale factor so it stays readable on HiDPI
-                let k = win.scale_factor().round().max(1.0) as i64;
-                // normalized cursor -> pixels inside the letterboxed video rect
-                let (px, py) = ((rx + cx as f64 * rw) as i64, (ry + cy as f64 * rh) as i64);
-                for (j, row) in ARROW.iter().enumerate() {
-                    for (i, c) in row.bytes().enumerate() {
-                        let col = match c {
-                            b'#' => 0x00_00_00,
-                            b'o' => 0xFF_FF_FF,
-                            _ => continue,
-                        };
-                        for (dy, dx) in (0..k).flat_map(|y| (0..k).map(move |x| (y, x))) {
-                            let (x, y) = (px + i as i64 * k + dx, py + j as i64 * k + dy);
-                            if (0..width as i64).contains(&x) && (0..height as i64).contains(&y) {
-                                buf[y as usize * width as usize + x as usize] = col;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let _ = buf.present();
-    }
-}
-
-impl ApplicationHandler for App {
-    /// Creates the window and softbuffer surface once; the host cursor is hidden because the video carries its own.
-    /// Starts fullscreen: the host sizes the virtual monitor to the window, so fullscreen is the size to match.
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.win.is_some() {
-            return;
-        }
-        let attrs = Window::default_attributes().with_title("double-screen").with_fullscreen(Some(Fullscreen::Borderless(None)));
-        let win = Rc::new(el.create_window(attrs).unwrap());
-        self.born = Instant::now();
-        let ctx = Context::new(win.clone()).unwrap();
-        self.surf = Some(Surface::new(&ctx, win.clone()).unwrap());
-        win.set_cursor_visible(false); // the host cursor is drawn in the video
-        self.win = Some(win);
-    }
-
-    /// Runs every loop turn: drains the channel (keeping only the newest frame), redraws if anything changed,
-    /// and re-arms an 8 ms wake-up instead of using an event-loop proxy (simpler; costs a little idle CPU).
-    /// A disconnected channel (decode thread ended) closes the window.
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        // Drain without blocking; decode only the last frame.
-        let mut dirty = false;
+    /// Draws the whole window: black, letterboxed video, cursor sprite, HUD while the mouse moves.
+    /// Handles F11 (borderless fullscreen toggle) and reports the window size once. Returns false once the
+    /// stream has ended.
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let ctx = ui.ctx().clone();
+        // Drain without blocking; upload only the newest frame.
+        let mut alive = true;
+        let mut img = None;
         loop {
             match self.rx.try_recv() {
-                Ok(Ev::Frame(i)) => {
-                    self.img = Some(i);
-                    dirty = true;
-                }
-                Ok(Ev::Cursor(c)) => {
-                    self.cursor = c;
-                    dirty = true;
-                }
+                Ok(Ev::Frame(i)) => img = Some(i),
+                Ok(Ev::Cursor(c)) => self.cursor = c,
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return el.exit(),
+                Err(TryRecvError::Disconnected) => {
+                    alive = false;
+                    break;
+                }
             }
         }
-        if dirty {
-            if let Some(w) = &self.win {
-                w.request_redraw();
+        if let Some(i) = img {
+            self.size = [i.w, i.h];
+            let ci = ColorImage::from_rgb(self.size, &i.rgb);
+            match &mut self.tex {
+                Some(t) => t.set(ci, TextureOptions::LINEAR),
+                None => self.tex = Some(ctx.load_texture("video", ci, TextureOptions::LINEAR)),
             }
         }
+        let arrow = self.arrow.get_or_insert_with(|| {
+            let px: Vec<u8> = ARROW
+                .iter()
+                .flat_map(|r| r.bytes())
+                .flat_map(|c| match c {
+                    b'#' => [0, 0, 0, 255],
+                    b'o' => [255, 255, 255, 255],
+                    _ => [0, 0, 0, 0],
+                })
+                .collect();
+            ctx.load_texture("arrow", ColorImage::from_rgba_unmultiplied([12, ARROW.len()], &px), TextureOptions::NEAREST)
+        });
+
+        let win = ui.max_rect();
+        let p = ui.painter();
+        p.rect_filled(win, 0.0, Color32::BLACK);
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        if let Some(t) = &self.tex {
+            let (x, y, w, h) =
+                video_rect(win.width() as f64, win.height() as f64, self.size[0] as f64, self.size[1] as f64);
+            let r = Rect::from_min_size(win.min + vec2(x as f32, y as f32), vec2(w as f32, h as f32));
+            p.image(t.id(), r, uv, Color32::WHITE);
+            if let Some((cx, cy)) = self.cursor {
+                // sprite scaled by whole physical pixels so it stays crisp and readable on HiDPI
+                let ppp = ctx.pixels_per_point();
+                let k = ppp.round().max(1.0) / ppp;
+                let at = r.min + vec2(cx * r.width(), cy * r.height());
+                p.image(arrow.id(), Rect::from_min_size(at, vec2(12.0, ARROW.len() as f32) * k), uv, Color32::WHITE);
+            }
+        }
+
+        // Starts fullscreen: the host sizes the virtual monitor to the window, so fullscreen is the size to match.
+        // F11 toggles borderless fullscreen; the only input handled, nothing goes to the host
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if !self.fs_asked && self.born.elapsed() >= Duration::from_millis(200) {
+            self.fs_asked = true;
+            if !fullscreen {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+            }
+        }
+        if ctx.input(|i| i.key_pressed(Key::F11)) {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
+        }
+
         // Tell the host our screen size, once. Fullscreen entry animates through several sizes, so wait
         // until it has been stable for 500 ms; if fullscreen never happens, report after 3 s anyway.
         if self.hello.is_some() {
-            if let Some(w) = self.win.clone() {
-                let s = w.inner_size();
-                let settled = self.size_since.elapsed() >= Duration::from_millis(500);
-                let ready = w.fullscreen().is_some() || self.born.elapsed() >= Duration::from_secs(3);
-                if settled && ready && s.width > 0 && s.height > 0 {
-                    if let Some(h) = self.hello.take() {
-                        eprintln!("risoluzione inviata all'host: {}x{}", s.width, s.height);
-                        let _ = h.send((s.width, s.height));
-                    }
+            let px = (win.size() * ctx.pixels_per_point()).round();
+            let px = (px.x as u32, px.y as u32);
+            if px != self.px {
+                eprintln!("finestra {}x{}", px.0, px.1);
+                (self.px, self.size_since) = (px, Instant::now());
+            }
+            let settled = self.size_since.elapsed() >= Duration::from_millis(500);
+            let ready = fullscreen || self.born.elapsed() >= Duration::from_secs(3);
+            if settled && ready && px.0 > 0 && px.1 > 0 {
+                if let Some(h) = self.hello.take() {
+                    eprintln!("risoluzione inviata all'host: {}x{}", px.0, px.1);
+                    let _ = h.send(px);
                 }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
-        // ponytail: 8ms poll instead of an EventLoopProxy; switch if idle CPU matters.
-        el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(8)));
-    }
 
-    /// Close, redraw, resize (log + redraw) and F11 fullscreen; all other input is ignored.
-    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
-        match ev {
-            WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::RedrawRequested => self.draw(),
-            WindowEvent::Resized(sz) => {
-                eprintln!("finestra {}x{}", sz.width, sz.height);
-                self.size_since = Instant::now();
-                if let Some(w) = &self.win {
-                    w.request_redraw();
-                }
+        // HUD only while the mouse moves; otherwise the local cursor is hidden (the host's is in the video)
+        let still = ctx.input(|i| i.pointer.time_since_last_movement());
+        if still < 2.0 && ctx.input(|i| i.pointer.has_pointer()) {
+            let bar = Rect::from_min_size(win.min, vec2(win.width(), 48.0));
+            p.rect_filled(bar, 0.0, Color32::from_black_alpha(204));
+            let font = FontId::proportional(14.0);
+            let ink = Color32::from_rgb(0xED, 0xED, 0xEA);
+            let mut x = bar.left() + 20.0;
+            let items = [
+                self.host.clone(),
+                format!("{} ms", self.rtt.as_millis()),
+                format!("{} × {}", self.size[0], self.size[1]),
+            ];
+            for t in items {
+                x = p.text(pos2(x, bar.center().y), Align2::LEFT_CENTER, t, font.clone(), ink).right() + 24.0;
             }
-            // F11 toggles borderless fullscreen; the only input handled, nothing goes to the host
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.logical_key == Key::Named(NamedKey::F11) {
-                    if event.state == ElementState::Pressed && !event.repeat {
-                        if let Some(w) = &self.win {
-                            w.set_fullscreen(match w.fullscreen() {
-                                Some(_) => None,
-                                None => Some(Fullscreen::Borderless(None)),
-                            });
-                        }
-                    }
-                }
-            }
-            _ => {}
+            let exit = if fullscreen { "F11 esci" } else { "F11 schermo intero" };
+            p.text(bar.right_center() - vec2(20.0, 0.0), Align2::RIGHT_CENTER, exit, font, Color32::from_rgb(0x9A, 0x9A, 0x94));
+            ctx.request_repaint_after(Duration::from_secs_f32(2.0 - still));
+        } else {
+            ctx.set_cursor_icon(CursorIcon::None);
         }
+        alive
     }
-}
-
-/// Creates the window and blocks in the event loop until it closes or the decode thread ends.
-/// `hello` receives the window size in pixels once, when it is stable (the caller forwards it to the host).
-pub fn run(rx: Receiver<Ev>, hello: Sender<(u32, u32)>) -> anyhow::Result<()> {
-    let el = EventLoop::new()?;
-    let now = Instant::now();
-    let mut app =
-        App { rx, win: None, surf: None, img: None, cursor: None, hello: Some(hello), size_since: now, born: now };
-    el.run_app(&mut app)?;
-    Ok(())
 }
 
 #[cfg(test)]
