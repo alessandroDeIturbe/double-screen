@@ -16,6 +16,27 @@ use winit::{
 };
 use openh264::{decoder::Decoder, formats::YUVSource};
 
+/// Host cursor sprite: black outline, white fill. Scaled by the window scale factor.
+const ARROW: [&str; 17] = [
+    "#...........",
+    "##..........",
+    "#o#.........",
+    "#oo#........",
+    "#ooo#.......",
+    "#oooo#......",
+    "#ooooo#.....",
+    "#oooooo#....",
+    "#ooooooo#...",
+    "#oooooooo#..",
+    "#ooooo#####.",
+    "#oo#oo#.....",
+    "#o#.#oo#....",
+    "##..#oo#....",
+    "#....#oo#...",
+    ".....#oo#...",
+    "......##....",
+];
+
 pub struct Img {
     w: usize,
     h: usize,
@@ -113,10 +134,21 @@ impl App {
                 }
             }
             if let Some((cx, cy)) = self.cursor {
+                let k = win.scale_factor().round().max(1.0) as i64;
                 let (px, py) = ((rx + cx as f64 * rw) as i64, (ry + cy as f64 * rh) as i64);
-                for y in py.max(0)..(py + 6).min(height as i64) {
-                    for x in px.max(0)..(px + 6).min(width as i64) {
-                        buf[y as usize * width as usize + x as usize] = 0xFF_FF_FF;
+                for (j, row) in ARROW.iter().enumerate() {
+                    for (i, c) in row.bytes().enumerate() {
+                        let col = match c {
+                            b'#' => 0x00_00_00,
+                            b'o' => 0xFF_FF_FF,
+                            _ => continue,
+                        };
+                        for (dy, dx) in (0..k).flat_map(|y| (0..k).map(move |x| (y, x))) {
+                            let (x, y) = (px + i as i64 * k + dx, py + j as i64 * k + dy);
+                            if (0..width as i64).contains(&x) && (0..height as i64).contains(&y) {
+                                buf[y as usize * width as usize + x as usize] = col;
+                            }
+                        }
                     }
                 }
             }
@@ -167,7 +199,8 @@ impl ApplicationHandler for App {
         match ev {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::RedrawRequested => self.draw(),
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(sz) => {
+                eprintln!("finestra {}x{}", sz.width, sz.height);
                 if let Some(w) = &self.win {
                     w.request_redraw();
                 }
