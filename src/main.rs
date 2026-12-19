@@ -81,7 +81,15 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         None => {
             #[cfg(windows)]
-            dpi_aware();
+            {
+                // opened by double click: drop the console window Windows gave this command-line binary
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn FreeConsole() -> i32;
+                }
+                unsafe { FreeConsole() };
+                dpi_aware();
+            }
             gui::run(None)
         }
         Some(Cmd::Host { addr, pin, monitor, list, stats }) => host(addr, pin, monitor, list, stats),
