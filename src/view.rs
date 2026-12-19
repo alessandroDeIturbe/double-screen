@@ -1,4 +1,6 @@
 //! Client: shows decoded frames (display only, no input forwarded). Runs on main thread.
+//! Last stage of the client pipeline: `Ev` events arrive from the decode thread (see main.rs) over a channel;
+//! the host cursor is drawn here as a sprite, since the video does not contain it.
 use softbuffer::{Context, Surface};
 use std::{
     num::NonZeroU32,
@@ -37,6 +39,7 @@ const ARROW: [&str; 17] = [
     "......##....",
 ];
 
+/// Decoded RGB picture (3 bytes per pixel) at the host monitor's resolution.
 pub struct Img {
     w: usize,
     h: usize,
@@ -49,15 +52,18 @@ pub enum Ev {
     Cursor(Option<(f32, f32)>),
 }
 
+/// Window state: latest image and cursor, redrawn when events arrive.
 struct App {
     rx: Receiver<Ev>,
     win: Option<Rc<Window>>,
     surf: Option<Surface<Rc<Window>, Rc<Window>>>,
     img: Option<Img>,
+    // normalized 0..1 inside the video, None = host cursor outside the shared monitor
     cursor: Option<(f32, f32)>,
 }
 
-/// Largest aspect-preserving rect (x, y, w, h) centered in the window.
+/// Largest aspect-preserving rect (x, y, w, h) centered in the window (letterbox).
+/// Also the basis for placing the cursor, so video and cursor use the same mapping.
 fn video_rect(ww: f64, wh: f64, vw: f64, vh: f64) -> (f64, f64, f64, f64) {
     let s = (ww / vw).min(wh / vh);
     let (w, h) = (vw * s, vh * s);
@@ -71,10 +77,12 @@ pub struct H264 {
 }
 
 impl H264 {
+    /// Starts without a decoder; it is created on the first keyframe.
     pub fn new() -> Self {
         Self { dec: None }
     }
 
+    /// Decodes one access unit; None while waiting for a keyframe, when the decoder buffers, or on error.
     pub fn decode(&mut self, keyframe: bool, data: &[u8]) -> Option<Img> {
         if self.dec.is_none() {
             if !keyframe {
@@ -101,12 +109,14 @@ impl H264 {
 }
 
 impl App {
+    /// Video rect inside the current window, None until a frame and window exist.
     fn rect(&self) -> Option<(f64, f64, f64, f64)> {
         let (win, img) = (self.win.as_ref()?, self.img.as_ref()?);
         let s = win.inner_size();
         Some(video_rect(s.width as f64, s.height as f64, img.w as f64, img.h as f64))
     }
 
+    /// Software render: clear, nearest-neighbor scale the video into the letterbox, then draw the cursor.
     fn draw(&mut self) {
         let Some(win) = self.win.clone() else { return };
         let PhysicalSize { width, height } = win.inner_size();
@@ -134,7 +144,9 @@ impl App {
                 }
             }
             if let Some((cx, cy)) = self.cursor {
+                // sprite scaled by the window scale factor so it stays readable on HiDPI
                 let k = win.scale_factor().round().max(1.0) as i64;
+                // normalized cursor -> pixels inside the letterboxed video rect
                 let (px, py) = ((rx + cx as f64 * rw) as i64, (ry + cy as f64 * rh) as i64);
                 for (j, row) in ARROW.iter().enumerate() {
                     for (i, c) in row.bytes().enumerate() {
@@ -158,6 +170,7 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    /// Creates the window and softbuffer surface once; the host cursor is hidden because the video carries its own.
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.win.is_some() {
             return;
@@ -169,6 +182,9 @@ impl ApplicationHandler for App {
         self.win = Some(win);
     }
 
+    /// Runs every loop turn: drains the channel (keeping only the newest frame), redraws if anything changed,
+    /// and re-arms an 8 ms wake-up instead of using an event-loop proxy (simpler; costs a little idle CPU).
+    /// A disconnected channel (decode thread ended) closes the window.
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         // Drain without blocking; decode only the last frame.
         let mut dirty = false;
@@ -195,6 +211,7 @@ impl ApplicationHandler for App {
         el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(8)));
     }
 
+    /// Close, redraw, resize (log + redraw) and F11 fullscreen; all other input is ignored.
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
         match ev {
             WindowEvent::CloseRequested => el.exit(),
@@ -205,6 +222,7 @@ impl ApplicationHandler for App {
                     w.request_redraw();
                 }
             }
+            // F11 toggles borderless fullscreen; the only input handled, nothing goes to the host
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.logical_key == Key::Named(NamedKey::F11) {
                     if event.state == ElementState::Pressed && !event.repeat {
@@ -222,6 +240,7 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Creates the window and blocks in the event loop until it closes or the decode thread ends.
 pub fn run(rx: Receiver<Ev>) -> anyhow::Result<()> {
     let el = EventLoop::new()?;
     let mut app = App { rx, win: None, surf: None, img: None, cursor: None };
@@ -242,6 +261,7 @@ mod tests {
     }
 
     #[test]
+    // Real encoder -> decoder: IDR flags, color fidelity, P-frame decode, and resync after garbage / late join.
     fn h264_roundtrip() {
         let (w, h) = (64u32, 48u32);
         // Gradient background + 16x16 colored square in the center (the part we check).

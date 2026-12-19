@@ -1,5 +1,6 @@
 //! `double-screen setup`: wizard that installs external dependencies with explicit consent.
 //! Pinned versions + SHA256 only; nothing runs without [y/N] (or --yes).
+//! Not part of the streaming path: run once per machine (`double-screen setup`) before host/client.
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,18 +14,21 @@ use std::{
 };
 
 #[derive(Clone, Copy, PartialEq, Debug, clap::ValueEnum)]
+/// Which side of the link this machine is.
 pub enum Role {
     Host,
     Client,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+/// External dependency the wizard can check or install.
 pub enum Dep {
     VirtualDisplay,
     Firewall,
     LinuxLibs,
 }
 
+/// A pinned download: exact version and expected SHA256 (never "latest").
 pub struct Asset {
     pub name: &'static str,
     pub version: &'static str,
@@ -33,10 +37,15 @@ pub struct Asset {
     pub file: &'static str,
 }
 
+/// Must match the host's default listen port (main.rs).
 const PORT: u16 = 7878;
+/// Hardware id of the virtual display device node (IddCx driver).
 const HWID: &str = r"Root\MttVDD";
+/// Windows Display device class, used when creating the device node.
 const DISPLAY_CLASS_GUID: &str = "4D36E968-E325-11CE-BFC1-08002BE10318";
+/// Name of the inbound firewall rule.
 const RULE: &str = "double-screen";
+/// Where the driver reads its settings (resolutions, monitor count).
 const VDD_SETTINGS_DIR: &str = r"C:\VirtualDisplayDriver";
 /// Runtime libs winit/softbuffer dlopen on Linux (X11 or Wayland + xkbcommon).
 const LINUX_LIBS: [(&str, &str); 7] = [
@@ -102,6 +111,7 @@ pub fn assets(arch: &str) -> Result<[Asset; 2]> {
 
 /// Downloads + the exact PowerShell script run elevated for the missing Windows deps.
 pub fn windows_plan(missing: &[Dep], arch: &str, tmp: &str) -> Result<(Vec<Asset>, String)> {
+    // the script itself is shown to the user verbatim before they consent
     let t = tmp.replace('\'', "''"); // PowerShell single-quote escape
     let mut s = String::from("$ErrorActionPreference = 'Stop'\n");
     let mut dl = vec![];
@@ -137,10 +147,13 @@ pub fn windows_plan(missing: &[Dep], arch: &str, tmp: &str) -> Result<(Vec<Asset
     Ok((dl, s))
 }
 
+/// Lowercase hex SHA256, same format as the pinned hashes.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Wizard entry: shows the plan, asks consent, downloads, verifies, installs elevated, then prints next steps.
+/// `os_override` is only honored with dry_run, because it cannot install for another OS.
 pub fn run(role: Option<Role>, yes: bool, dry_run: bool, os_override: Option<String>) -> Result<()> {
     let real_os = env::consts::OS;
     let os = os_override.as_deref().unwrap_or(real_os);
@@ -285,6 +298,7 @@ fn installed(d: Dep) -> Option<bool> {
     }
 }
 
+/// Libraries from LINUX_LIBS absent from the `ldconfig -p` cache (all reported if ldconfig is missing).
 fn missing_linux_libs() -> Vec<(&'static str, &'static str)> {
     let out = ["ldconfig", "/sbin/ldconfig"]
         .iter()
@@ -294,6 +308,7 @@ fn missing_linux_libs() -> Vec<(&'static str, &'static str)> {
     LINUX_LIBS.into_iter().filter(|(lib, _)| !out.contains(lib)).collect()
 }
 
+/// Downloads with curl (https only, TLS 1.2+) and deletes the file if the SHA256 differs.
 fn download_verified(a: &Asset, dir: &Path) -> Result<()> {
     let path = dir.join(a.file);
     println!("Scarico {} ...", a.url);
@@ -315,6 +330,7 @@ fn download_verified(a: &Asset, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Runs the install script in an elevated PowerShell (UAC prompt); fails if the user declines.
 fn run_elevated(script: &Path) -> Result<()> {
     // script path via env var: no user data inside the -Command string, no quoting games
     let st = Command::new("powershell")
@@ -332,10 +348,12 @@ fn run_elevated(script: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Current monitor ids, used to spot the virtual monitor that appears after install.
 fn monitor_ids() -> Vec<u32> {
     crate::capture::list_monitors().map(|v| v.iter().map(|m| m.id).collect()).unwrap_or_default()
 }
 
+/// Polls up to ~20 s for a monitor not in `before` (the driver needs a moment to register it).
 fn wait_new_monitor(before: &[u32]) -> Option<u32> {
     for _ in 0..20 {
         if let Some(id) = monitor_ids().into_iter().find(|id| !before.contains(id)) {
@@ -353,6 +371,7 @@ fn local_ip() -> Option<String> {
     Some(s.local_addr().ok()?.ip().to_string())
 }
 
+/// Prompts on stdout and returns the lowercase trimmed answer.
 fn ask(q: &str) -> Result<String> {
     print!("{q}");
     io::stdout().flush()?;
@@ -364,6 +383,7 @@ fn ask(q: &str) -> Result<String> {
 /// Fresh temp dir, removed on drop (also on error paths).
 struct TempDir(PathBuf);
 impl TempDir {
+    /// Unique path (pid + nanos). `create = false` only reserves the name, for --dry-run.
     fn new(create: bool) -> Result<Self> {
         let n = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let p = env::temp_dir().join(format!("double-screen-setup-{}-{n}", std::process::id()));
@@ -374,6 +394,7 @@ impl TempDir {
     }
 }
 impl Drop for TempDir {
+    /// Best-effort cleanup: errors ignored, the dir may not exist.
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -384,6 +405,7 @@ mod tests {
     use super::*;
 
     #[test]
+    // SHA256 helper, and the Windows plan: pinned https URLs/hashes, quote escaping, firewall rule.
     fn plan_and_hash() {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let (d, _) = deps("windows", Role::Host).unwrap();

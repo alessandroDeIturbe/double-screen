@@ -1,4 +1,7 @@
 //! Encrypted TCP transport: Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s, PSK derived from PIN.
+//! Sits between `proto::Msg` and the socket on both sides. Wire format: each Noise record is sent as
+//! u16 BE length + ciphertext (so <= 65535); a message is u32 BE length + postcard bytes, cut into
+//! CHUNK-sized records. `Tx` is shared by host threads behind a Mutex; `Rx` is used by one client thread.
 use crate::proto::Msg;
 use anyhow::{Result, bail, ensure};
 use blake2::{Blake2s256, Digest};
@@ -7,20 +10,28 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
+/// Upper bound on one message (16 MiB): rejects absurd lengths before allocating.
 const MAX_MSG: usize = 16 << 20;
+/// Max plaintext per record, so ciphertext + tag fits the u16 length prefix.
 const CHUNK: usize = 65519; // Noise limit 65535 minus 16-byte tag
+/// Noise pattern: no static keys, authenticated only by the PIN-derived PSK.
 const PARAMS: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
 
+/// Handshaken connection; `split` it into send and receive halves.
 pub struct Conn(TcpStream, Arc<StatelessTransportState>);
+/// Send half: stream, shared cipher state, record nonce counter.
 pub struct Tx(TcpStream, Arc<StatelessTransportState>, u64);
+/// Receive half: stream, shared cipher state, record nonce counter (must match the peer's send order).
 pub struct Rx(TcpStream, Arc<StatelessTransportState>, u64);
 
 // ponytail: single salted hash; a 6-digit PIN is brute-forceable offline from a sniffed
 // handshake. Swap in argon2/scrypt if the LAN is hostile.
+/// PIN -> 32-byte PSK. Both sides must derive the same key or the handshake fails.
 fn psk(pin: &str) -> [u8; 32] {
     Blake2s256::new().chain_update(b"double-screen/v1/psk").chain_update(pin.as_bytes()).finalize().into()
 }
 
+/// Writes one length-prefixed record (u16 BE length + bytes).
 fn put(s: &mut TcpStream, b: &[u8]) -> Result<()> {
     // one write: with TCP_NODELAY, separate length+body writes become two packets
     let mut v = Vec::with_capacity(b.len() + 2);
@@ -29,6 +40,7 @@ fn put(s: &mut TcpStream, b: &[u8]) -> Result<()> {
     Ok(s.write_all(&v)?)
 }
 
+/// Reads one length-prefixed record.
 fn get(s: &mut TcpStream) -> Result<Vec<u8>> {
     let mut l = [0; 2];
     s.read_exact(&mut l)?;
@@ -37,6 +49,7 @@ fn get(s: &mut TcpStream) -> Result<Vec<u8>> {
     Ok(b)
 }
 
+/// Two-message NN handshake; `init` = client side. A wrong PIN is detected by the responder.
 fn handshake(mut s: TcpStream, pin: &str, init: bool) -> Result<Conn> {
     s.set_nodelay(true)?;
     let k = psk(pin);
@@ -52,18 +65,22 @@ fn handshake(mut s: TcpStream, pin: &str, init: bool) -> Result<Conn> {
         let n = hs.write_message(&[], &mut buf)?;
         put(&mut s, &buf[..n])?;
     }
+    // stateless mode: explicit nonces let Tx and Rx share the state from different threads
     Ok(Conn(s, Arc::new(hs.into_stateless_transport_mode()?)))
 }
 
+/// Host side: binds, accepts exactly one connection, then handshakes (blocks until a client arrives).
 pub fn listen(addr: &str, pin: &str) -> Result<Conn> {
     handshake(TcpListener::bind(addr)?.accept()?.0, pin, false)
 }
 
+/// Client side: connects and handshakes.
 pub fn connect(addr: &str, pin: &str) -> Result<Conn> {
     handshake(TcpStream::connect(addr)?, pin, true)
 }
 
 impl Conn {
+    /// Splits into independent halves; the socket is cloned so each direction has its own handle.
     pub fn split(self) -> (Tx, Rx) {
         let r = self.0.try_clone().expect("tcp clone");
         (Tx(self.0, self.1.clone(), 0), Rx(r, self.1, 0))
@@ -88,6 +105,7 @@ impl Tx {
 }
 
 impl Rx {
+    /// Reassembles one message from records; errors on oversize, bad decryption or trailing bytes.
     pub fn recv(&mut self) -> Result<Msg> {
         let mut plain = Vec::new();
         let mut out = vec![0; CHUNK + 16];
@@ -117,6 +135,7 @@ mod tests {
     use super::*;
 
     #[test]
+    // Multi-record message roundtrip both ways, and a wrong PIN must fail the handshake on both sides.
     fn roundtrip_and_bad_pin() {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let addr = format!("127.0.0.1:{port}");

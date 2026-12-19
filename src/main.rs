@@ -1,3 +1,7 @@
+//! Entry point and the two pipelines.
+//! Host: capture (main thread) -> encode H.264 + encrypted send (sender thread); a third thread sends the
+//! cursor. Client: receive + decode (worker thread) -> window (main thread, see `view`).
+//! `setup` is a standalone wizard and is not part of the streaming path.
 mod capture;
 mod net;
 mod proto;
@@ -19,12 +23,14 @@ const IDR_EVERY: Duration = Duration::from_secs(2);
 /// refine quality, otherwise text can stay blurry after a big change.
 const REFINE: u8 = 3;
 
+/// Command-line root: one subcommand per role.
 #[derive(Parser)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
 }
 
+/// Subcommands: `host`, `client`, `setup`.
 #[derive(Subcommand)]
 enum Cmd {
     /// PC principale: cattura un monitor e lo trasmette
@@ -65,6 +71,7 @@ enum Cmd {
     },
 }
 
+/// Dispatches the subcommand.
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Host { addr, pin, monitor, list, stats } => host(addr, pin, monitor, list, stats),
@@ -108,6 +115,8 @@ fn keep_awake() {
     }
 }
 
+/// Host: waits for ONE client (the listener is dropped after `accept`), then streams the chosen monitor
+/// until the client disconnects or a thread fails.
 fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, stats: bool) -> Result<()> {
     #[cfg(windows)]
     dpi_aware();
@@ -117,9 +126,11 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
         }
         return Ok(());
     }
+    // main thread lives for the whole session, so the Windows per-thread flag sticks
     keep_awake();
     let pin = pin.unwrap_or_else(|| {
         use std::hash::{BuildHasher, RandomState};
+        // std-only randomness (RandomState is seeded by the OS); 6 digits, not a secret-grade generator
         format!("{:06}", RandomState::new().hash_one(0u8) % 1_000_000)
     });
     let mut cap = capture::Capturer::new(monitor)?;
@@ -130,6 +141,8 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
 
     // Pipeline: capture (here) -> encode+send thread; cursor in its own thread at ~125 Hz.
     // The rendezvous channel (0) caps queueing: capture waits instead of building a stale backlog.
+    // Frames and cursor updates both write to the same encrypted stream: the Mutex serializes whole
+    // messages so records of different messages never interleave (and the nonce counter stays ordered).
     let tx = Arc::new(Mutex::new(tx));
     let tx_cur = tx.clone();
     thread::spawn(move || {
@@ -137,12 +150,14 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
         let mut last = None;
         loop {
             let c = cur.get();
+            // send only on change: an idle cursor costs no bandwidth
             if c != last {
                 if tx_cur.lock().unwrap().send(&Msg::Cursor(c)).is_err() {
                     return;
                 }
                 last = c;
             }
+            // ~125 Hz
             thread::sleep(Duration::from_millis(8));
         }
     });
@@ -154,16 +169,21 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
         let (mut t0, mut n, mut enc_t, mut bytes) = (Instant::now(), 0u32, Duration::ZERO, 0usize);
         loop {
             match frx.recv_timeout(Duration::from_millis(50)) {
+                // new picture: reload and arm REFINE re-encodes of the same picture
                 Ok((fw, fh, rgba)) => {
                     enc.load(fw, fh, &rgba)?;
                     (w, h, refine) = (fw, fh, REFINE);
                 }
+                // static screen: re-encode the last picture to let P-frames sharpen it
                 Err(RecvTimeoutError::Timeout) if refine > 0 => refine -= 1,
+                // idle: send nothing
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
             let t = Instant::now();
+            // IDR on the first frame and then every IDR_EVERY; between them only P-frames
             let idr = last_idr.is_none_or(|i| i.elapsed() >= IDR_EVERY);
+            // None = encoder emitted nothing
             let Some((keyframe, data)) = enc.encode(idr)? else { continue };
             enc_t += t.elapsed();
             if keyframe {
@@ -171,6 +191,7 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
             }
             (n, bytes) = (n + 1, bytes + data.len());
             tx.lock().unwrap().send(&Msg::Frame { w, h, keyframe, data })?;
+            // --stats: one line per second, counters reset after printing
             if stats && t0.elapsed() >= Duration::from_secs(1) {
                 let s = t0.elapsed().as_secs_f64();
                 println!(
@@ -195,17 +216,21 @@ fn host(addr: String, pin: Option<String>, monitor: Option<u32>, list: bool, sta
     }
 }
 
+/// Client: connects, decodes on a worker thread and hands finished images to the window loop,
+/// which owns the main thread (winit requires it on some platforms).
 fn client(addr: String, pin: String) -> Result<()> {
     keep_awake();
+    // _tx unused: the client never sends
     let (_tx, mut rx) = net::connect(&addr, &pin)?.split();
     let (msg_tx, msg_rx) = mpsc::channel();
     thread::spawn(move || {
-        // H.264 decode here, off the UI thread
+        // H.264 decode here, off the UI thread, so a slow decode never freezes the window
         let mut dec = view::H264::new();
         while let Ok(m) = rx.recv() {
             let ev = match m {
                 Msg::Frame { keyframe, data, .. } => match dec.decode(keyframe, &data) {
                     Some(i) => view::Ev::Frame(i),
+                    // waiting for a keyframe or decoder error: show nothing new
                     None => continue,
                 },
                 Msg::Cursor(c) => view::Ev::Cursor(c),

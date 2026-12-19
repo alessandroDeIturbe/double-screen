@@ -1,3 +1,5 @@
+//! Host side of the pipeline: monitor capture, cursor polling and H.264 encoding.
+//! `Capturer` runs on the main thread, `H264` on the sender thread, `CursorReader` on its own thread.
 use anyhow::{Result, anyhow, ensure};
 use openh264::{
     encoder::{BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, QpRange, RateControlMode, UsageType},
@@ -13,6 +15,7 @@ pub const BITRATE_BPS: u32 = 30_000_000;
 /// Max quantizer (lower = sharper). See the `.qp()` call in the encoder config.
 pub const MAX_QP: u8 = 26;
 
+/// Monitor description for `host --list`.
 pub struct MonitorInfo {
     pub id: u32,
     pub name: String,
@@ -23,6 +26,7 @@ pub struct MonitorInfo {
     pub primary: bool,
 }
 
+/// All monitors known to the OS (also used by setup to detect the new virtual monitor).
 pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
     Monitor::all()?
         .iter()
@@ -40,6 +44,7 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
         .collect()
 }
 
+/// Screen grabber for one monitor; remembers a hash of the last frame.
 pub struct Capturer {
     mon: Monitor,
     rect: (i32, i32, u32, u32),
@@ -67,6 +72,8 @@ impl CursorReader {
 }
 
 impl Capturer {
+    /// Picks `monitor_id`. Without it: the last non-primary monitor (the virtual one, extended display);
+    /// if there is none, the primary with a warning (mirror fallback).
     pub fn new(monitor_id: Option<u32>) -> Result<Self> {
         let mons = Monitor::all()?;
         let mon = match monitor_id {
@@ -93,6 +100,7 @@ impl Capturer {
         let mut hs = DefaultHasher::new();
         hs.write(&buf); // ponytail: SipHash ~1GB/s, swap for xxhash if frame hashing shows in profile
         let hash = hs.finish();
+        // identical frames are not returned, so a static screen sends nothing
         if hash == self.last {
             return Ok(None);
         }
@@ -100,24 +108,28 @@ impl Capturer {
         Ok(Some((w, h, buf)))
     }
 
+    /// Monitor rectangle (x, y, w, h) in desktop coordinates; used to normalize the cursor.
     pub fn rect(&self) -> (i32, i32, u32, u32) {
         self.rect
     }
 }
 
 /// Low-latency H.264 encoder: P-frames only (OpenH264 has no B-frames/lookahead), IDR on demand.
+/// One instance per connection so the first frame is an IDR the new client can start from.
 pub struct H264 {
     enc: Encoder,
     yuv: YUVBuffer,
 }
 
 impl H264 {
+    /// Builds the encoder; see the inline notes for why each option is set.
     pub fn new() -> Result<Self> {
         let cfg = EncoderConfig::new()
             .usage_type(UsageType::ScreenContentRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
             .bitrate(BitRate::from_bps(BITRATE_BPS))
             .max_frame_rate(FrameRate::from_hz(60.0))
+            // lowest CPU cost: capture + encode must fit in a 16 ms frame budget
             .complexity(Complexity::Low)
             // rate control da solo sceglieva un QP alto (testo sfocato a ~1 Mbit/s su 12 di budget):
             // limito il quantizzatore, la LAN ha banda
