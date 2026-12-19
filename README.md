@@ -1,56 +1,101 @@
 # double-screen
 
-Usa un secondo computer come schermo esteso. L'host (Windows) crea un monitor virtuale e lo trasmette in H.264 cifrato; il client (macOS) lo mostra a schermo intero. Il client è solo display: non invia né tastiera né mouse.
+Usa un secondo computer come schermo esteso, in rete locale. Un computer fa da **host**: crea un monitor virtuale e ne trasmette il video, cifrato, in H.264. L'altro fa da **client**: mostra quel video a schermo intero. Il client è solo un display: non invia mouse né tastiera all'host.
 
-La risoluzione del monitor virtuale si adatta da sola a quella dello schermo del client.
+- **Host Windows**: crea un monitor virtuale con [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver).
+- **Host macOS**: crea un display virtuale con CGVirtualDisplay (API privata di macOS).
+- **Client**: Windows o macOS, qualsiasi combinazione.
+- La risoluzione del monitor virtuale diventa **uguale a quella dello schermo del client**, qualunque sia, così il video si vede 1:1.
+- Il cursore dell'host viene disegnato dal client, quindi resta fluido.
+- Host e client tengono acceso lo schermo finché sono in esecuzione.
 
-## Requisiti
+## Uso rapido (GUI)
 
-- Host: Windows 10/11, toolchain Rust MSVC, NASM, [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) installato in `C:\VirtualDisplayDriver`.
-- Client: macOS, toolchain Rust, NASM (`brew install nasm`).
-- I due computer devono raggiungersi in rete sulla porta TCP 7878.
+1. Apri `double-screen.exe` (Windows) o `Double Screen.app` (macOS) su entrambi i computer.
+2. Sul computer che ospita il monitor scegli **Host** e premi **Avvia**: viene mostrato il PIN (6 cifre).
+3. Sull'altro computer scegli **Client**, inserisci l'indirizzo dell'host (`IP:7878`) e il PIN, poi **Connetti**.
+4. Sposta il puntatore sul monitor virtuale: è uno schermo esteso, quindi si raggiunge uscendo dal bordo dello schermo principale. La posizione si cambia dalle impostazioni di sistema (Schermi su macOS, Impostazioni schermo su Windows).
 
-## Compilare
+Il client va a schermo intero; F11 entra ed esce. "Cambia ruolo" riporta alla scelta iniziale. Ruolo e indirizzi recenti sono salvati in `~/.config/double-screen.conf` (Windows: `%APPDATA%\double-screen.conf`).
+
+La porta TCP **7878** dell'host deve essere raggiungibile dal client.
+
+## Prima volta
+
+**Windows (host)**
+- Serve il Virtual Display Driver in `C:\VirtualDisplayDriver`. Dalla GUI scegli il ruolo host e segui la procedura guidata di installazione (oppure `double-screen setup --role host`). Windows chiede l'autorizzazione (UAC).
+- A ogni sessione l'host attiva il monitor virtuale e lo disattiva alla fine: Windows mostra la richiesta di autorizzazione all'avvio e alla chiusura. Quando non sei in sessione il monitor non esiste.
+- Se la risoluzione del client non è tra quelle del driver (tolleranza 16x64 px), il driver viene ricaricato e il monitor lampeggia per qualche secondo.
+
+**macOS (host)**
+- Alla prima cattura macOS chiede il permesso **Registrazione schermo** per l'app (o per il terminale, se lanci da lì). Vai in Impostazioni di Sistema > Privacy e sicurezza.
+- Per leggere la posizione del puntatore può servire **Accessibilità**. Se manca, l'host stampa "cursore non leggibile" e il client non mostra il cursore.
+- Il display virtuale resta visibile per una trentina di secondi dopo la fine della sessione, poi macOS lo toglie.
+
+**macOS (client)**
+- Un'app non notarizzata si apre la prima volta con clic destro > **Apri**.
+
+## Pacchetti pronti
+
+Gli script producono i file da distribuire in `dist/`:
 
 ```powershell
-# Windows: usare PowerShell (non Git Bash, che nasconde link.exe)
-cargo build --release
+# Windows, da PowerShell (non Git Bash)
+.\scripts\package-windows.ps1     # -> dist\double-screen-windows.zip
 ```
 
 ```sh
 # macOS
-cargo build --release
+sh scripts/package-mac.sh         # -> dist/Double Screen.app e dist/double-screen-macos.zip
 ```
 
-Il binario è in `target/release/double-screen` (`.exe` su Windows).
+L'app per Mac è firmata ad-hoc e nativa del Mac su cui viene compilata (Apple Silicon o Intel).
 
-## Avviare
+## Da riga di comando
 
-1. Sul PC Windows (host), da PowerShell nella cartella del progetto:
-
-```powershell
-.\target\release\double-screen.exe host --pin 123456
-```
-
-Opzioni utili: `--stats` (fps, ms di encode, kbit/s ogni secondo), `--list` (elenca i monitor), `--monitor ID` (condivide un monitor esistente invece di adattare quello virtuale), `--addr 0.0.0.0:7878`. Senza `--pin` ne viene generato uno a 6 cifre e stampato.
-
-2. Sul Mac (client), indicando l'IP del PC Windows:
+Il binario senza argomenti apre la GUI. Con un sottocomando si usa da terminale:
 
 ```sh
-./target/release/double-screen client 10.21.1.13:7878 --pin 123456
+# host: crea il monitor virtuale e trasmette
+double-screen host --pin 123456 [--stats] [--addr 0.0.0.0:7878] [--monitor ID] [--list]
+
+# client: si collega e mostra il video
+double-screen client 192.168.1.10:7878 --pin 123456
+
+# procedura guidata di installazione delle dipendenze
+double-screen setup --role host|client [--yes] [--dry-run]
 ```
 
-La finestra si apre a schermo intero (F11 per uscire/entrare). Il PIN deve essere identico sui due lati.
+- `--pin` deve essere di 6 cifre; se manca l'host ne genera uno e lo stampa.
+- `--stats` stampa ogni secondo fps, ms di codifica e kbit/s.
+- `--list` elenca i monitor; `--monitor ID` condivide un monitor esistente invece di crearne uno virtuale.
+- La riga di comando, dopo un handshake fallito (PIN sbagliato), torna in ascolto.
 
-## Procedura guidata
+## Compilare
+
+Servono Rust, un compilatore C/C++ e NASM (per il codec H.264).
 
 ```sh
-double-screen setup --role host      # oppure --role client
-double-screen setup --dry-run        # mostra il piano senza installare nulla
+cargo build --release     # binario in target/release/double-screen
+cargo test --release
 ```
 
-## Note
+- **Windows**: usa PowerShell con la toolchain MSVC (Visual Studio Build Tools) e NASM nel PATH. Git Bash nasconde `link.exe`.
+- **macOS**: `brew install nasm`; Xcode Command Line Tools.
 
-- L'host accetta un solo client alla volta; per riconnettere, riavviare l'host.
-- Se la risoluzione richiesta non è tra quelle del driver (tolleranza 16x64 px), il driver viene ricaricato: può comparire un breve lampeggio.
-- Host e client tengono lo schermo acceso finché sono in esecuzione.
+## Sicurezza
+
+- Il collegamento usa Noise (`NNpsk0`) con una chiave derivata dal PIN, e tutto il traffico è cifrato.
+- Il PIN è di 6 cifre: chi intercetta un handshake può provarle offline. **Usa il programma solo su reti locali di cui ti fidi.** Un segreto più lungo o uno scambio PAKE sono previsti come sviluppo futuro.
+- L'host accetta un solo client alla volta; dopo un handshake fallito attende un secondo prima di riaccettare.
+
+## Sviluppi futuri
+
+- Miglioramento delle prestazioni: latenza, fluidità e uso di CPU/banda (cattura, codifica e rendering).
+- Autenticazione più forte: segreto più lungo o scambio PAKE al posto del PIN a 6 cifre.
+
+## Limiti noti
+
+- Su macOS il display virtuale si posiziona dove decide il sistema; regolalo dalle impostazioni.
+- L'host macOS usa un'API privata di CoreGraphics: può smettere di funzionare con versioni future del sistema.
+- Linux non è supportato come host.
