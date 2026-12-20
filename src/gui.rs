@@ -304,6 +304,8 @@ struct HostUi {
     restart: bool,
     peer: Option<SocketAddr>,
     res: Option<(u32, u32)>,
+    /// Last problem the host reported without stopping (e.g. mirror instead of a virtual monitor).
+    warn: Option<String>,
     /// Last HIST samples of fps, encode ms, kbit/s.
     hist: VecDeque<[f64; 3]>,
     copied: Option<Instant>,
@@ -353,6 +355,7 @@ impl App {
                 size: None,
                 run: None,
                 stopping: None,
+                warn: None,
                 restart: false,
                 peer: None,
                 res: None,
@@ -446,7 +449,7 @@ impl App {
         let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], PORT)), Duration::from_millis(500));
         keep_awake(false);
         self.host.stopping = Some(r);
-        (self.host.peer, self.host.res) = (None, None);
+        (self.host.peer, self.host.res, self.host.warn) = (None, None, None);
         self.host.hist.clear();
     }
 
@@ -521,6 +524,7 @@ impl App {
                 match m {
                     HostMsg::Ev(HostEv::Connected(a)) => self.host.peer = Some(a),
                     HostMsg::Ev(HostEv::Streaming(w, h)) => self.host.res = Some((w, h)),
+                    HostMsg::Ev(HostEv::Warn(w)) => self.host.warn = Some(w),
                     HostMsg::Ev(HostEv::Stats { fps, ms, kbps }) => {
                         if self.host.hist.len() == HIST {
                             self.host.hist.pop_front();
@@ -528,7 +532,7 @@ impl App {
                         self.host.hist.push_back([fps, ms, kbps]);
                     }
                     HostMsg::End => {
-                        (self.host.peer, self.host.res) = (None, None);
+                        (self.host.peer, self.host.res, self.host.warn) = (None, None, None);
                         self.host.hist.clear();
                     }
                     HostMsg::Fatal(e) => fatal = Some(e),
@@ -736,6 +740,10 @@ impl App {
             let res = self.host.res.map_or(String::new(), |s| format!(" · {}", dims(s)));
             ui.label(txt(format!("Connesso a {}{res}", peer.ip()), 18.0, false, p.ink));
         });
+        if let Some(w) = &self.host.warn {
+            ui.add_space(12.0);
+            ui.label(txt(w.clone(), 14.0, false, p.red));
+        }
         ui.add_space(if narrow { 40.0 } else { 64.0 });
         let last = self.host.hist.back().copied().unwrap_or_default();
         let hist = &self.host.hist;

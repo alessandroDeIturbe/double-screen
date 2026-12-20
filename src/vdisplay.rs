@@ -198,13 +198,18 @@ unsafe extern "system" {
     fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
 }
 
-/// Runs `pnputil /enable-device` or `/disable-device` on the driver, elevated: Windows shows its usual
-/// permission prompt (UAC), which is the only moment admin rights are needed. Waits for the result.
+/// Switches the driver's device on or off, elevated: Windows shows its usual permission prompt (UAC), which
+/// is the only moment admin rights are needed. Waits for the result. Uses PowerShell's Enable/Disable-PnpDevice:
+/// `pnputil /enable-device` was seen failing with "device not connected" (1167) on a device that the cmdlet
+/// enables fine, and it reports 50 for an already enabled one. The cmdlet does nothing when already in state.
 fn set_device(enable: bool) -> Result<()> {
     let verb = wide("runas");
-    let file = wide("pnputil.exe");
-    let flag = if enable { "/enable-device" } else { "/disable-device" };
-    let params = wide(&format!("{flag} \"{}\"", instance_id()));
+    let file = wide("powershell.exe");
+    let cmdlet = if enable { "Enable-PnpDevice" } else { "Disable-PnpDevice" };
+    let params = wide(&format!(
+        "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"try {{ {cmdlet} -InstanceId '{}' -Confirm:$false -ErrorAction Stop }} catch {{ exit 3 }}\"",
+        instance_id()
+    ));
     let mut info = ShellExecuteInfo {
         size: std::mem::size_of::<ShellExecuteInfo>() as u32,
         mask: 0x40, // SEE_MASK_NOCLOSEPROCESS: we need the handle to wait for the exit code
@@ -223,7 +228,7 @@ fn set_device(enable: bool) -> Result<()> {
         process: 0,
     };
     if unsafe { ShellExecuteExW(&mut info) } == 0 || info.process == 0 {
-        bail!("autorizzazione negata o pnputil non avviabile");
+        bail!("autorizzazione negata o PowerShell non avviabile");
     }
     let mut code = 1u32;
     unsafe {
@@ -231,9 +236,8 @@ fn set_device(enable: bool) -> Result<()> {
         GetExitCodeProcess(info.process, &mut code);
         CloseHandle(info.process);
     }
-    // 0 = done, 3010 = done but a reboot is suggested, 50 = already in the requested state
-    if !matches!(code, 0 | 50 | 3010) {
-        bail!("pnputil ha restituito {code}");
+    if code != 0 {
+        bail!("{cmdlet} ha restituito {code} (3 = il driver ha rifiutato il cambio di stato)");
     }
     Ok(())
 }
@@ -421,6 +425,14 @@ mod tests {
         assert_eq!(closest_mode(&offered[..1], 2008, 1286), None);
         // a tie between two modes goes to the bigger one
         assert_eq!(closest_mode(&[(2048, 1262, 60), (2048, 1294, 60)], 2048, 1278), Some((2048, 1294)));
+    }
+
+    /// Hardware test: `start()` from a worker thread, as the GUI host does (two permission prompts).
+    #[test]
+    #[ignore]
+    fn start_from_worker_thread() {
+        let r = std::thread::spawn(|| start().map(drop)).join().unwrap();
+        r.expect("virtual monitor from a worker thread");
     }
 
     /// Hardware test, run on purpose (`cargo test --release -- --ignored fit_real_driver`): needs the driver

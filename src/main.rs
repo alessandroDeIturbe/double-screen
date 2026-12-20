@@ -155,10 +155,36 @@ pub enum HostEv {
     Streaming(u32, u32),
     /// About once per second: frames sent per second, mean encode ms, kbit/s.
     Stats { fps: f64, ms: f64, kbps: f64 },
+    /// Something went wrong but the session goes on (e.g. no virtual monitor: the main screen is mirrored).
+    Warn(String),
 }
 
 /// Sink for `HostEv`.
 pub type Report = Arc<dyn Fn(HostEv) + Send + Sync>;
+
+/// Appends a line to `double-screen.log` next to the config file. The GUI build has no console, so this is
+/// where problems can be read afterwards. Best effort: a failure to log is ignored.
+pub fn log(msg: &str) {
+    use std::{io::Write, path::PathBuf};
+    let Some(base) = (if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
+    }) else {
+        return;
+    };
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(base.join("double-screen.log")) {
+        let _ = writeln!(f, "[{secs}] {msg}");
+    }
+}
+
+/// A problem that does not stop the session: printed, logged and shown in the GUI.
+fn warn(report: &Report, msg: String) {
+    eprintln!("{msg}");
+    log(&msg);
+    report(HostEv::Warn(msg));
+}
 
 /// 6 random digits from std only (RandomState is seeded by the OS); not a secret-grade generator.
 pub fn new_pin() -> String {
@@ -286,7 +312,9 @@ fn stream(
     // permission), switched off when `_vmon` is dropped at the end of the session.
     #[cfg(windows)]
     let _vmon = if monitor.is_none() {
-        vdisplay::start().map_err(|e| eprintln!("{e:#}")).ok()
+        vdisplay::start()
+            .map_err(|e| warn(&report, format!("monitor virtuale non attivato, condivido lo schermo principale (mirror): {e:#}")))
+            .ok()
     } else {
         None
     };
@@ -296,10 +324,10 @@ fn stream(
             Ok((w, h)) => {
                 // H.264 (YUV 4:2:0) needs even sizes; an odd window loses at most one pixel row/column
                 if let Err(e) = vdisplay::fit(w & !1, h & !1) {
-                    eprintln!("risoluzione del monitor virtuale non adattata: {e:#}");
+                    warn(&report, format!("risoluzione del monitor virtuale non adattata: {e:#}"));
                 }
             }
-            Err(_) => eprintln!("il client non ha inviato la sua risoluzione: monitor lasciato com'e"),
+            Err(_) => warn(&report, "il client non ha inviato la sua risoluzione: monitor lasciato com'e".into()),
         }
     }
     // macOS: a virtual display of the client's size is created for this session and shared by id;
@@ -314,12 +342,12 @@ fn stream(
                     (Some(d), Some(id))
                 }
                 Err(e) => {
-                    eprintln!("display virtuale non creato, condivido lo schermo principale (mirror): {e:#}");
+                    warn(&report, format!("display virtuale non creato, condivido lo schermo principale (mirror): {e:#}"));
                     (None, None)
                 }
             },
             Err(_) => {
-                eprintln!("il client non ha inviato la sua risoluzione: condivido lo schermo principale (mirror)");
+                warn(&report, "il client non ha inviato la sua risoluzione: condivido lo schermo principale (mirror)".into());
                 (None, None)
             }
         },
